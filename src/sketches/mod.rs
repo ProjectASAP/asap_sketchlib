@@ -92,6 +92,7 @@ pub mod hll;
 pub use hll::{
     Classic, Ertl, HyperLogLog, HyperLogLogDelta, HyperLogLogHip, HyperLogLogHipP12,
     HyperLogLogHipP14, HyperLogLogHipP16, HyperLogLogP12, HyperLogLogP14, HyperLogLogP16,
+    HyperLogLogSparse,
 };
 
 pub mod kll;

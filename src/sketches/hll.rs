@@ -43,8 +43,12 @@ use crate::{
 use std::marker::PhantomData;
 
 mod delta;
+mod sparse;
 mod wire;
 pub use delta::HyperLogLogDelta;
+pub use sparse::{
+    HyperLogLogSparse, certified_failure_probability, level_linear_counting_estimate,
+};
 pub use wire::HllWireVariant;
 
 /// Generic HyperLogLog sketch parameterized by estimation variant, register storage, and hasher.
