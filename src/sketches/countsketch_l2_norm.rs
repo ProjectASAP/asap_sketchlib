@@ -303,14 +303,138 @@ impl<H: SketchHasher> CountSketchWithL2Norm<H> {
 #[cfg(test)]
 mod tests_count_l2_hh {
     use super::*;
+    use std::collections::HashMap;
 
-    /// 11 rows x (11 column bits + 1 sign bit) = 132 bits of one 128-bit
-    /// hash: the deep rows' columns would reuse the shallow rows' signs.
+    /// The cells `key` lands in, row by row, read from the sketch after a
+    /// single unit update of `key` into an empty sketch.
+    fn touched_cells(rows: usize, cols: usize, seed_index: usize, key: &DataInput) -> Vec<(usize, i64)> {
+        let mut sketch: CountSketchWithL2Norm =
+            CountSketchWithL2Norm::with_dimensions_and_seed_index(rows, cols, seed_index);
+        sketch.update_weighted(key, 1);
+        (0..rows)
+            .map(|row| {
+                let counters = sketch.as_storage().row_slice(row);
+                let col = counters
+                    .iter()
+                    .position(|&counter| counter != 0)
+                    .expect("one cell per row is touched");
+                (col, counters[col])
+            })
+            .collect()
+    }
+
+    /// 21 rows x (11 column bits + 1 sign bit) is past one 128-bit hash.
+    /// The rows are cut into blocks of `128 / 12 = 10`; block `b` hashes at
+    /// seed index `seed_index + 20 b` and slices that hash exactly as a
+    /// one-hash sketch does, so block 0 is today's layout.
     #[test]
-    #[should_panic(expected = "hash bits")]
-    fn count_sketch_with_l2_norm_rejects_column_bits_that_reach_the_sign_bits() {
-        let _: CountSketchWithL2Norm =
-            CountSketchWithL2Norm::with_dimensions_and_seed_index(11, 2048, 0);
+    fn rows_past_one_key_hash_draw_one_hash_per_block() {
+        use crate::common::hash128_seeded;
+        let (rows, cols, seed_index) = (21, 2048, 3);
+        let mask_bits = cols_mask_bits(cols);
+        let rows_per_hash = 128 / (mask_bits as usize + 1);
+        assert_eq!(rows_per_hash, 10);
+        for id in 0..200u64 {
+            let key = DataInput::U64(id);
+            let expected: Vec<(usize, i64)> = (0..rows)
+                .map(|row| {
+                    let block = row / rows_per_hash;
+                    let hash = hash128_seeded(seed_index + 20 * block, &key);
+                    CountSketchWithL2Norm::cell_for_row(hash, row % rows_per_hash, cols, mask_bits)
+                })
+                .collect();
+            assert_eq!(touched_cells(rows, cols, seed_index, &key), expected, "key {id}");
+        }
+    }
+
+    /// Two rows in different hash blocks are independent: among key pairs
+    /// that collide in row 0, the share that also collides in row 9 (the
+    /// first row of the second block at 4096 columns) is about `1/cols`.
+    #[test]
+    fn rows_in_different_hash_blocks_collide_independently() {
+        let (rows, cols) = (10, 4096);
+        let mut by_first_row: HashMap<usize, Vec<usize>> = HashMap::new();
+        let keys = 20_000u64;
+        for id in 0..keys {
+            let cells = touched_cells(rows, cols, 0, &DataInput::U64(id));
+            by_first_row.entry(cells[0].0).or_default().push(cells[9].0);
+        }
+        let (mut pairs, mut both) = (0u64, 0u64);
+        for cols_in_row_nine in by_first_row.values() {
+            for (i, left) in cols_in_row_nine.iter().enumerate() {
+                for right in &cols_in_row_nine[i + 1..] {
+                    pairs += 1;
+                    both += u64::from(left == right);
+                }
+            }
+        }
+        let expected = pairs as f64 / cols as f64;
+        assert!(pairs > 40_000, "{pairs} colliding pairs");
+        assert!((both as f64) < 4.0 * expected + 10.0, "{both} of {pairs} pairs also collide in row 9 (expected about {expected:.1})");
+    }
+
+    /// The rows' bound holds at 21 rows: over random streams the median row
+    /// misses `F2` by more than `ε₂ = √(2 / (0.1 cols))` (each row's
+    /// Chebyshev bound at failure 0.1) in no trial.
+    #[test]
+    fn wide_multi_block_l2_stays_within_the_row_bound() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+        let (rows, cols) = (21, 2048);
+        let f2_error = (2.0 / (0.1 * cols as f64)).sqrt();
+        let mut rng = StdRng::seed_from_u64(0x5EED_0021);
+        for trial in 0..100 {
+            let mut sketch: CountSketchWithL2Norm =
+                CountSketchWithL2Norm::with_dimensions_and_seed_index(rows, cols, 0);
+            let mut f2 = 0.0f64;
+            for _ in 0..2_000 {
+                let weight = rng.random_range(1..=10i64);
+                sketch.update_weighted(&DataInput::U64(rng.random()), weight);
+                f2 += (weight * weight) as f64;
+            }
+            let estimate = sketch.l2_squared();
+            assert!(
+                (estimate - f2).abs() <= f2_error * f2,
+                "trial {trial}: l2² {estimate} against F2 {f2}"
+            );
+        }
+    }
+
+    /// Merging two multi-block sketches with the same seeds adds their
+    /// counters: the result is the sketch of the concatenated stream.
+    #[test]
+    fn multi_block_merge_is_the_sketch_of_both_streams() {
+        let shape = |seed_index| -> CountSketchWithL2Norm {
+            CountSketchWithL2Norm::with_dimensions_and_seed_index(21, 2048, seed_index)
+        };
+        let (mut left, mut right, mut both) = (shape(2), shape(2), shape(2));
+        for id in 0..500u64 {
+            let key = DataInput::U64(id);
+            if id % 2 == 0 {
+                left.update_weighted(&key, id as i64 + 1);
+            } else {
+                right.update_weighted(&key, id as i64 + 1);
+            }
+            both.update_weighted(&key, id as i64 + 1);
+        }
+        assert_eq!(left.key_hash_seeds(), right.key_hash_seeds());
+        assert_eq!(left.key_hash_seeds().len(), 3);
+        left.merge(&right);
+        assert_eq!(left.as_storage().as_slice(), both.as_storage().as_slice());
+        assert_eq!(left.l2(), both.l2());
+        for id in 0..500u64 {
+            assert_eq!(left.estimate(&DataInput::U64(id)), both.estimate(&DataInput::U64(id)));
+        }
+    }
+
+    /// Sketches that hash at different seeds do not merge.
+    #[test]
+    #[should_panic(expected = "seed mismatch")]
+    fn multi_block_merge_requires_equal_seeds() {
+        let mut left: CountSketchWithL2Norm =
+            CountSketchWithL2Norm::with_dimensions_and_seed_index(21, 2048, 1);
+        let right: CountSketchWithL2Norm =
+            CountSketchWithL2Norm::with_dimensions_and_seed_index(21, 2048, 2);
+        left.merge(&right);
     }
 
     /// 10 x 2048 spends 120 bits and is accepted.

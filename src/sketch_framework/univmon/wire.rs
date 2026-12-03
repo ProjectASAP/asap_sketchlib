@@ -714,7 +714,7 @@ impl UnivMon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sketch_framework::univmon::UNIVMON_MAX_LAYERS;
+    use crate::sketch_framework::univmon::{UNIVMON_MAX_LAYERS, UNIVMON_MAX_ROWS};
     use crate::{
         DEFAULT_CANONICAL_SEED_INDEX, DataInput, MATRIX_MAX_ROWS, RegularPath, SketchHasher,
         Vector2D,
@@ -787,33 +787,99 @@ mod tests {
         assert!(UnivMon::from_asapv1(&encoded).is_ok());
     }
 
-    /// A layer past `MATRIX_MAX_ROWS` rows builds in memory but is refused
+    /// A layer past `UNIVMON_MAX_ROWS` rows builds in memory but is refused
     /// when encoded and when decoded.
     #[test]
     fn univmon_rejects_too_many_layer_rows() {
-        let rows = MATRIX_MAX_ROWS + 1;
+        let rows = UNIVMON_MAX_ROWS + 1;
         let problem = UnivMon::new(4, rows, 16, 3)
             .to_asapv1()
-            .expect_err("a layer past MATRIX_MAX_ROWS must not serialize")
+            .expect_err("a layer past UNIVMON_MAX_ROWS must not serialize")
             .to_string();
-        assert!(problem.contains("MATRIX_MAX_ROWS"), "got {problem}");
+        assert!(problem.contains("UNIVMON_MAX_ROWS"), "got {problem}");
 
-        let um = populated();
+        let encoded = UnivMon::new(4, UNIVMON_MAX_ROWS, 16, 3)
+            .to_asapv1()
+            .expect("the boundary itself is eligible");
+        let (_, _, payload) = envelope::split(&encoded).expect("split");
+        let mut payload: PyramidPayload<u64> = from_slice(payload).expect("payload");
+        // Sized to the crafted geometry, with the seeds that geometry hashes
+        // at, so the row bound is what bites.
+        payload.counts = vec![0; rows * 16 * 3];
+        let meta = key_hash_blocks_metadata::<DefaultXxHasher>(3, rows as u32, 16, 4, "u64");
+        let crafted = envelope::encode(
+            kind::UNIVMON_KEY_HASH_BLOCKS,
+            &rmp_serde::to_vec_named(&meta).expect("metadata"),
+            &rmp_serde::to_vec(&payload).expect("payload"),
+        );
+        let problem = UnivMon::from_asapv1(&crafted)
+            .expect_err("layer rows past UNIVMON_MAX_ROWS must be rejected")
+            .to_string();
+        assert!(problem.contains("UNIVMON_MAX_ROWS"), "got {problem}");
+    }
+
+    /// A pyramid whose rows fit one key hash keeps kind `0x10 0x01`, so
+    /// every state encoded before key-hash blocks still decodes and
+    /// re-encodes to the same bytes.
+    #[test]
+    fn univmon_within_one_key_hash_keeps_the_one_hash_kind() {
+        for (rows, cols) in [(2, 16), (5, 2048), (5, 5_630_630), (10, 2048), (MATRIX_MAX_ROWS, 32)] {
+            let encoded = UnivMon::new(4, rows, cols, 2).to_asapv1().expect("serialize");
+            assert_eq!(&encoded[7..10], &[2u8, 0x10, 0x01], "{rows}x{cols}");
+        }
+    }
+
+    /// Rows past one key hash encode under `0x10 0x02`, whose metadata names
+    /// the rows each hash serves and every layer's per-block seeds, and the
+    /// state round-trips byte for byte.
+    #[test]
+    fn univmon_past_one_key_hash_round_trips_under_the_key_hash_blocks_kind() {
+        use crate::common::hash::seed_for_index;
+        let mut um = UnivMon::new(16, 21, 2048, 3);
+        for id in 0..400u64 {
+            um.update_weighted(&DataInput::U64(id % 97), (id % 5 + 1) as i64);
+        }
         let encoded = um.to_asapv1().expect("serialize");
-        let mut meta = metadata_of(&encoded);
-        meta.rows = rows as u32;
-        let layers = meta.layers as usize;
-        let cols = meta.cols as usize;
-        // Sized to the crafted geometry, so the row bound is what bites.
-        let mut payload: PyramidPayload<String> = payload_of(&encoded);
-        payload.counts = vec![0; rows * cols * layers];
-        let problem = UnivMon::from_asapv1(&crafted(&meta, &payload))
-            .expect_err("layer rows past MATRIX_MAX_ROWS must be rejected")
-            .to_string();
-        assert!(problem.contains("MATRIX_MAX_ROWS"), "got {problem}");
+        assert_eq!(&encoded[7..10], &[2u8, 0x10, 0x02]);
+        let (_, metadata, _) = envelope::split(&encoded).expect("split");
+        let meta: UnivMonKeyHashBlocksMetadata = from_slice(metadata).expect("metadata");
+        assert_eq!(meta.metadata_version, 2);
+        assert_eq!((meta.layers, meta.rows, meta.cols), (3, 21, 2048));
+        assert_eq!(meta.rows_per_key_hash, 10);
+        let expected: Vec<u64> = (0..3usize)
+            .flat_map(|layer| (0..3usize).map(move |block| seed_for_index(layer + 20 * block)))
+            .collect();
+        assert_eq!(meta.key_hash_seeds, expected);
 
-        // The boundary itself is eligible.
-        assert!(UnivMon::new(4, MATRIX_MAX_ROWS, 16, 3).to_asapv1().is_ok());
+        let decoded = UnivMon::from_asapv1(&encoded).expect("deserialize");
+        assert_eq!(decoded.estimate_l2(), um.estimate_l2());
+        assert_eq!(decoded.estimate_cardinality(), um.estimate_cardinality());
+        for layer in 0..3 {
+            assert_eq!(
+                decoded.layer_sketches[layer].key_hash_seeds(),
+                um.layer_sketches[layer].key_hash_seeds()
+            );
+        }
+        assert_eq!(decoded.to_asapv1().expect("re-serialize"), encoded);
+    }
+
+    /// A `0x10 0x02` state whose seeds are not the ones this build hashes a
+    /// block at is refused: its counters were placed by other hashes.
+    #[test]
+    fn univmon_key_hash_blocks_rejects_other_seeds() {
+        let encoded = UnivMon::new(16, 21, 2048, 2).to_asapv1().expect("serialize");
+        let (_, metadata, payload) = envelope::split(&encoded).expect("split");
+        let mut meta: UnivMonKeyHashBlocksMetadata = from_slice(metadata).expect("metadata");
+        meta.key_hash_seeds[4] ^= 1;
+        let crafted = envelope::encode(
+            kind::UNIVMON_KEY_HASH_BLOCKS,
+            &rmp_serde::to_vec_named(&meta).expect("metadata"),
+            payload,
+        );
+        let problem = UnivMon::from_asapv1(&crafted)
+            .expect_err("other seeds must be rejected")
+            .to_string();
+        assert!(problem.contains("metadata mismatch"), "got {problem}");
     }
 
     #[test]

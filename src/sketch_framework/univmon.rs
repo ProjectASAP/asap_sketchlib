@@ -799,10 +799,40 @@ mod tests {
         UnivMon::new(4, 2, 16, UNIVMON_BOTTOM_LAYER_SEED_INDEX + 1);
     }
 
+    /// Rows past one 128-bit key hash build: each block of rows draws its own
+    /// hash, so a 21 x 2048 pyramid has independent rows and answers like a
+    /// narrow one on a single heavy key.
     #[test]
-    #[should_panic(expected = "hash bits")]
-    fn new_rejects_column_bits_that_reach_the_sign_bits() {
-        UnivMon::new(4, 11, 2048, 2);
+    fn new_builds_rows_past_one_key_hash() {
+        let mut sketch = UnivMon::new(4, 21, 2048, 3);
+        assert_eq!(sketch.layer_sketches[0].key_hash_seeds().len(), 3);
+        sketch.update_weighted(&DataInput::U64(7), 40);
+        assert_eq!(sketch.estimate_l2(), 40.0);
+        assert_eq!(sketch.layer_sketches[0].estimate(&DataInput::U64(7)), 40.0);
+    }
+
+    /// Two 21-row pyramids over halves of one stream merge into the pyramid
+    /// of the whole stream.
+    #[test]
+    fn rows_past_one_key_hash_merge() {
+        let (mut left, mut right, mut both) = (
+            UnivMon::new(64, 21, 2048, 3),
+            UnivMon::new(64, 21, 2048, 3),
+            UnivMon::new(64, 21, 2048, 3),
+        );
+        for id in 0..300u64 {
+            let side = if id % 3 == 0 { &mut left } else { &mut right };
+            side.update_weighted(&DataInput::U64(id), (id % 7 + 1) as i64);
+            both.update_weighted(&DataInput::U64(id), (id % 7 + 1) as i64);
+        }
+        left.merge(&right);
+        assert_eq!(left.estimate_l2(), both.estimate_l2());
+        for layer in 0..3 {
+            assert_eq!(
+                left.layer_sketches[layer].as_storage().as_slice(),
+                both.layer_sketches[layer].as_storage().as_slice()
+            );
+        }
     }
 
     /// `check_shape` accepts exactly the shapes `new` builds.
@@ -812,7 +842,8 @@ mod tests {
         for (heap, rows, cols, layers, valid) in [
             (4, 3, 2048, 8, true),
             (4, 10, 2048, 2, true),
-            (4, 11, 2048, 2, false),
+            (4, 11, 2048, 2, true),
+            (4, 21, 5_630_630, 1, true),
             (4, 2, 16, UNIVMON_MAX_LAYERS, true),
             (4, 2, 16, UNIVMON_MAX_LAYERS + 1, false),
             (0, 3, 16, 2, false),

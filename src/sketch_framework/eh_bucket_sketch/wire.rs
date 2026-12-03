@@ -402,6 +402,22 @@ pub(crate) mod tests {
         );
     }
 
+    /// A UnivMon bucket whose rows span several key hashes nests under its
+    /// own kind `0x10 0x02` and round-trips byte for byte.
+    #[test]
+    fn eh_bucket_sketch_nests_a_univmon_past_one_key_hash() {
+        let mut um = crate::UnivMon::new(8, 21, 2048, 2);
+        um.update_weighted(&DataInput::U64(5), 3);
+        let sketch = EhBucketSketch::UnivMon(um);
+        assert_eq!(
+            sketch_state(&sketch).expect("state").kind_id,
+            kind::UNIVMON_KEY_HASH_BLOCKS
+        );
+        let encoded = sketch.to_asapv1().expect("serialize");
+        let decoded = EhBucketSketch::from_asapv1(&encoded).expect("deserialize");
+        assert_eq!(decoded.to_asapv1().expect("re-serialize"), encoded);
+    }
+
     /// Every variant this build carries round-trips, keeps its type, and
     /// re-serializes byte-identically.
     #[test]
