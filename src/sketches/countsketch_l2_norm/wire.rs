@@ -38,6 +38,7 @@ use crate::asapv1::envelope;
 use crate::asapv1::kind;
 use crate::asapv1::kind::{COUNT_SKETCH_WITH_L2_NORM, COUNT_SKETCH_WITH_L2_NORM_CARRYING_L2};
 use crate::common::hash::check_matrix_rows;
+use crate::sketch_framework::univmon::UNIVMON_MAX_ROWS;
 use crate::{HashProfile, SketchHasher, Vector1D, Vector2D};
 
 use super::{CountSketchWithL2Norm, clamp_to_i64, row_capped_square_sum};
@@ -144,14 +145,38 @@ impl<'de> Deserialize<'de> for RetiredL2 {
 /// The hash-bit budget is [`CountSketchWithL2Norm::check_hash_bits`], the same check the
 /// constructor panics on, returned here as a `Result` so both wire doors fail
 /// closed instead of panicking.
-pub(crate) fn check_dimensions(rows: usize, cols: usize) -> Result<(), String> {
+///
+/// Under [`KeyHashLayout::KeyHashBlocks`] the rows may span several key
+/// hashes and are bounded by [`UNIVMON_MAX_ROWS`] instead.
+pub(crate) fn check_dimensions(
+    rows: usize,
+    cols: usize,
+    layout: KeyHashLayout,
+) -> Result<(), String> {
     if rows == 0 || cols == 0 {
         return Err(format!(
             "CountSketchWithL2Norm dimensions must be non-zero: rows={rows}, cols={cols}"
         ));
     }
-    check_matrix_rows("CountSketchWithL2Norm", rows)?;
-    CountSketchWithL2Norm::check_hash_bits(rows, cols)
+    match layout {
+        KeyHashLayout::OneKeyHash => {
+            check_matrix_rows("CountSketchWithL2Norm", rows)?;
+            CountSketchWithL2Norm::check_hash_bits(rows, cols)
+        }
+        KeyHashLayout::KeyHashBlocks if rows > UNIVMON_MAX_ROWS => Err(format!(
+            "CountSketchWithL2Norm rows {rows} exceeds UNIVMON_MAX_ROWS {UNIVMON_MAX_ROWS}"
+        )),
+        KeyHashLayout::KeyHashBlocks => Ok(()),
+    }
+}
+
+/// How an encoding places a key's cells: every row from one 128-bit key
+/// hash (the `0x19 0x01`, `0x10 0x01` and `0x11 0x01` kinds), or one hash
+/// per block of [`CountSketchWithL2Norm::rows_per_key_hash`] rows (`0x10 0x02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyHashLayout {
+    OneKeyHash,
+    KeyHashBlocks,
 }
 
 /// Rejects a seed index the hasher's seed list does not hold: the wire
@@ -172,8 +197,9 @@ pub(crate) fn check_seed_index(seed_index: usize, seed_list_len: usize) -> Resul
 /// names the first such row.
 pub(crate) fn layer_state<H: SketchHasher>(
     sketch: &CountSketchWithL2Norm<H>,
+    layout: KeyHashLayout,
 ) -> Result<&[i64], RmpEncodeError> {
-    check_dimensions(sketch.rows, sketch.cols).map_err(RmpEncodeError::Syntax)?;
+    check_dimensions(sketch.rows, sketch.cols, layout).map_err(RmpEncodeError::Syntax)?;
     let cells = sketch.rows.saturating_mul(sketch.cols);
     let counts = sketch.counts.as_slice();
     if counts.len() != cells {
@@ -212,8 +238,9 @@ pub(crate) fn rebuild_layer<H: SketchHasher>(
     cols: usize,
     seed_index: usize,
     counts: &[i64],
+    layout: KeyHashLayout,
 ) -> Result<CountSketchWithL2Norm<H>, RmpDecodeError> {
-    check_dimensions(rows, cols).map_err(RmpDecodeError::Uncategorized)?;
+    check_dimensions(rows, cols, layout).map_err(RmpDecodeError::Uncategorized)?;
     let cells = rows.saturating_mul(cols);
     if counts.len() != cells {
         return Err(RmpDecodeError::Uncategorized(format!(
@@ -249,9 +276,10 @@ impl<H: SketchHasher + HashProfile> CountSketchWithL2Norm<H> {
     /// seed list, or when a dimension or the seed index overflows its `u32`
     /// metadata field.
     pub fn to_asapv1(&self) -> Result<Vec<u8>, RmpEncodeError> {
-        check_dimensions(self.rows, self.cols).map_err(RmpEncodeError::Syntax)?;
+        check_dimensions(self.rows, self.cols, KeyHashLayout::OneKeyHash)
+            .map_err(RmpEncodeError::Syntax)?;
         check_seed_index(self.seed_index, H::seed_list().len()).map_err(RmpEncodeError::Syntax)?;
-        let counts = layer_state(self)?;
+        let counts = layer_state(self, KeyHashLayout::OneKeyHash)?;
         let field = |name: &str, value: usize| {
             u32::try_from(value).map_err(|_| {
                 RmpEncodeError::Syntax(format!(
@@ -312,6 +340,7 @@ impl<H: SketchHasher + HashProfile> CountSketchWithL2Norm<H> {
             meta.cols as usize,
             meta.seed_index as usize,
             &counts,
+            KeyHashLayout::OneKeyHash,
         )
     }
 }

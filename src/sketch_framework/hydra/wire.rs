@@ -764,6 +764,9 @@ impl Hydra {
                 prototype.layers, prototype.rows, prototype.cols, prototype.heap_size
             )));
         }
+        // A Hydra cell nests the one-key-hash pyramid (`0x10 0x01`).
+        crate::CountSketchWithL2Norm::check_hash_bits(prototype.rows, prototype.cols)
+            .map_err(encode_error)?;
         let fresh = UnivMon::new(
             prototype.heap_size,
             prototype.rows,

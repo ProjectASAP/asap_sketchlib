@@ -58,7 +58,9 @@ pub(crate) fn variant_name(kind_id: &[u8]) -> Option<&'static str> {
         kind::HLL_ERTL => Some("HLL"),
         kind::KLL => Some("KLL"),
         kind::UNIFORM_SAMPLING => Some("UniformSampling"),
-        kind::UNIVMON | kind::UNIVMON_CARRYING_L2 => Some("UnivMon"),
+        kind::UNIVMON | kind::UNIVMON_KEY_HASH_BLOCKS | kind::UNIVMON_CARRYING_L2 => {
+            Some("UnivMon")
+        }
         _ => None,
     }
 }
@@ -163,7 +165,15 @@ pub(crate) fn sketch_state(sketch: &EhBucketSketch) -> Result<SketchState, RmpEn
         EhBucketSketch::Kll(s) => triple(kind::KLL, &s.to_asapv1()?),
         #[cfg(feature = "experimental")]
         EhBucketSketch::Uniform(s) => triple(kind::UNIFORM_SAMPLING, &s.to_asapv1()?),
-        EhBucketSketch::UnivMon(s) => triple(kind::UNIVMON, &s.to_asapv1()?),
+        EhBucketSketch::UnivMon(s) => {
+            // UnivMon picks its kind by shape (one key hash or blocks of them).
+            let bytes = s.to_asapv1()?;
+            let kind_id = match envelope::split(&bytes).map_err(RmpEncodeError::Syntax)?.0 {
+                id if id == kind::UNIVMON_KEY_HASH_BLOCKS => kind::UNIVMON_KEY_HASH_BLOCKS,
+                _ => kind::UNIVMON,
+            };
+            triple(kind_id, &bytes)
+        }
     }
 }
 
@@ -213,9 +223,9 @@ fn rebuild_variant(triple: &SketchState) -> Result<EhBucketSketch, RmpDecodeErro
         kind::UNIFORM_SAMPLING => Ok(EhBucketSketch::Uniform(
             crate::UniformSampling::from_asapv1(&bytes)?,
         )),
-        kind::UNIVMON | kind::UNIVMON_CARRYING_L2 => Ok(EhBucketSketch::UnivMon(
-            crate::UnivMon::from_asapv1(&bytes)?,
-        )),
+        kind::UNIVMON | kind::UNIVMON_KEY_HASH_BLOCKS | kind::UNIVMON_CARRYING_L2 => Ok(
+            EhBucketSketch::UnivMon(crate::UnivMon::from_asapv1(&bytes)?),
+        ),
         other => Err(unknown_variant(other)),
     }
 }
@@ -400,6 +410,22 @@ pub(crate) mod tests {
             decoded.query(&DataInput::U64(42)),
             sketch.query(&DataInput::U64(42))
         );
+    }
+
+    /// A UnivMon bucket whose rows span several key hashes nests under its
+    /// own kind `0x10 0x02` and round-trips byte for byte.
+    #[test]
+    fn eh_bucket_sketch_nests_a_univmon_past_one_key_hash() {
+        let mut um = crate::UnivMon::new(8, 21, 2048, 2);
+        um.update_weighted(&DataInput::U64(5), 3);
+        let sketch = EhBucketSketch::UnivMon(um);
+        assert_eq!(
+            sketch_state(&sketch).expect("state").kind_id,
+            kind::UNIVMON_KEY_HASH_BLOCKS
+        );
+        let encoded = sketch.to_asapv1().expect("serialize");
+        let decoded = EhBucketSketch::from_asapv1(&encoded).expect("deserialize");
+        assert_eq!(decoded.to_asapv1().expect("re-serialize"), encoded);
     }
 
     /// Every variant this build carries round-trips, keeps its type, and

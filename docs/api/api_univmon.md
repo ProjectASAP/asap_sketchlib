@@ -38,9 +38,17 @@ independent:
 - `layers > UNIVMON_MAX_LAYERS` (19). Layer `i` hashes at seed index `i`, and
   the layers a key reaches are read from the hash at `UNIVMON_BOTTOM_LAYER_SEED_INDEX`
   (19). A 20th layer would hash at the finder's seed.
-- `rows * (ceil_log2(cols) + 1) > 128`. Every row of a layer reads
-  its column and its sign from one 128-bit hash; past this budget a deep row's
-  column reuses a shallow row's sign bit.
+
+Rows and columns are not bound by one hash. Each row reads its column from a
+`ceil_log2(cols)`-bit slice and its sign from one bit of a 128-bit key hash, so
+one hash serves `rows_per_key_hash = 128 / (ceil_log2(cols) + 1)` rows. A layer
+with more rows cuts them into blocks of that many: block `b` of layer `i`
+hashes the key at seed index `i + 20 b` (`CountSketchWithL2Norm::key_hash_seed_index`)
+and slices that hash exactly as block 0 does. Block 0 is the one-hash layout,
+so a shape within one hash hashes as before. Rows in one block are disjoint
+slices of one hash and rows in different blocks are different hashes, so every
+row is an independent draw, and `δ` below falls exponentially in `rows` at any
+`cols` (21 rows of 2,048 columns use 3 hashes per layer per update).
 
 ## Insert/Update
 
@@ -92,7 +100,8 @@ fn to_asapv1(&self) -> Result<Vec<u8>, RmpEncodeError>
 fn from_asapv1(bytes: &[u8]) -> Result<Self, RmpDecodeError>
 ```
 
-These produce/consume the **ASAPv1** wire envelope (kind `0x10 0x01`) — see the
+These produce/consume the **ASAPv1** wire envelope (kind `0x10 0x01`, or
+`0x10 0x02` when the rows span several key hashes) — see the
 [ASAPv1 wire format spec](../asapv1_wire_format.md). UnivMon hashes through the
 crate's default hasher, so its metadata carries that profile and no seed index:
 the bottom-layer finder's seed is fixed by the algorithm, and layer `i`'s
@@ -111,9 +120,13 @@ pyramid re-serializes byte-identically. `update_mode` and `candidate_complete`
 are carried: they are acquired from the stream, and a decoder that guessed them
 would pick the wrong query recurrence or report a widened threshold as zero.
 
-Every layer is a `CountSketchWithL2Norm` matrix, so `rows` carries that
-sketch's wire bound: `1 <= rows <= 20` (`MATRIX_MAX_ROWS`), refused by
-`to_asapv1` and `from_asapv1` past it.
+A pyramid whose rows fit one key hash and `MATRIX_MAX_ROWS` (20) encodes as
+`0x10 0x01`, byte for byte as before. Any other pyramid with
+`1 <= rows <= UNIVMON_MAX_ROWS` (64) encodes as `0x10 0x02`: the same payload,
+with metadata version 2 adding `rows_per_key_hash` and `key_hash_seeds` (every
+layer's per-block seeds, layer-major). The decoder refuses seeds other than the
+ones this build hashes each block at, and `merge` requires equal seeds. Past
+`UNIVMON_MAX_ROWS` rows `to_asapv1` and `from_asapv1` refuse the state.
 
 ## Examples
 
@@ -157,8 +170,9 @@ A column is a hash slice of `⌈log2 w⌉` bits taken modulo `w`, so `q = 1/w` w
 `w = ¾·2^⌈log2 w⌉`, doubles a third of them).
 
 By Chebyshev, one row misses by more than `ε F2` with probability at most
-`p = 2q / ε²`. The rows hash disjoint bit slices of one 128-bit hash, so they
-are independent. Their median (the mean of the two middle rows when `r` is
+`p = 2q / ε²`. The rows hash disjoint bit slices of one 128-bit hash, or of
+separately seeded hashes once they need more than 128 bits, so they are
+independent. Their median (the mean of the two middle rows when `r` is
 even) misses only when at least `⌈r/2⌉` rows miss on the same side, hence
 
 `P(|F2_est − F2| > ε F2) ≤ δ = P(Binomial(r, p) ≥ ⌈r/2⌉)`.
