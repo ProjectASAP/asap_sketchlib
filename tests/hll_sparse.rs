@@ -1,25 +1,15 @@
-//! The certifiable HyperLogLog state ([`HyperLogLogSparse`]): an exact hash
+//! The sparse-exact HyperLogLog state ([`HyperLogLogSparse`]): an exact hash
 //! set up to `m/8` distinct hashes, then the classic registers read by the
-//! level linear-counting estimator, with a failure probability certified
-//! without a distinct bound.
-//!
-//! Expected certificate values come from the independent oracle
-//! `tests/oracles/hll_level_certificate.py` (Python, standard library only,
-//! computed from the formula, never from this crate); rerun it with
-//! `python3 tests/oracles/hll_level_certificate.py`.
+//! classic estimator. Its accuracy above the threshold is measured, not
+//! certified here (the planner's measured-accuracy study).
 
-use asap_sketchlib::sketches::hll::{
-    HyperLogLogImpl, HyperLogLogSparse, certified_failure_probability,
-    level_linear_counting_estimate,
-};
+use asap_sketchlib::sketches::hll::{HyperLogLogImpl, HyperLogLogSparse};
 use asap_sketchlib::{Classic, DataInput, HllRegisterStorage, HllRegistersP12, HllRegistersP14};
 use proptest::prelude::*;
 
 asap_sketchlib::impl_hll_registers!(HllRegistersP8, 8, 1_usize << 8);
-asap_sketchlib::impl_hll_registers!(HllRegistersP10, 10, 1_usize << 10);
 asap_sketchlib::impl_hll_registers!(HllRegistersP17, 17, 1_usize << 17);
 
-type P10 = HyperLogLogSparse<HllRegistersP10>;
 type P12 = HyperLogLogSparse<HllRegistersP12>;
 type P14 = HyperLogLogSparse<HllRegistersP14>;
 
@@ -29,18 +19,6 @@ fn build<R: HllRegisterStorage>(items: impl IntoIterator<Item = u64>) -> HyperLo
         state.update(&DataInput::U64(item));
     }
     state
-}
-
-/// SplitMix64: a fixed, seedable stream of uniform 64-bit hashes.
-struct SplitMix64(u64);
-impl SplitMix64 {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
 }
 
 /// H2: up to the threshold T = m/8 = 512 (p 12) the state is the exact set of
@@ -72,103 +50,33 @@ fn densifies_at_threshold_plus_one() {
     assert_eq!(above.dense_registers(), Some(classic.registers_as_slice()));
 }
 
-/// The estimate over hand-set registers with K_1 = m/4 occupied (rank 1) is
-/// level-1 linear counting, `m ln(1 / (1 - 1/4))`. (Level 1 is today's
-/// small-range branch, so this also holds today: a regression guard.)
+/// Once dense, the estimate is the classic sketch's over the same
+/// registers (the readout the measured accuracy study measures).
 #[test]
-fn level_estimator_matches_linear_counting_at_level_one() {
-    let m = 1usize << 12;
-    let mut registers = vec![0u8; m];
-    registers[..m / 4].fill(1);
-    let expected = m as f64 * (1.0 / (1.0 - 0.25f64)).ln();
-    let estimate = level_linear_counting_estimate(&registers);
-    assert!(
-        (estimate - expected).abs() <= 1e-12 * expected,
-        "{estimate} vs {expected}"
-    );
-}
-
-/// Hand-set registers with K_1 = 0.9m, K_2 = 0.6m, K_3 = 0.4m: level 3 is the
-/// least with at most half occupied, so N̂ = ln(1 - 0.4) / ln(1 - 1/(4m)).
-/// Today's harmonic mean gives a different value.
-#[test]
-fn level_choice_is_least_level_with_half_empty() {
-    let m = 1usize << 12;
-    let mut registers = vec![0u8; m];
-    // 10% rank 0, 30% rank 1, 20% rank 2, 40% rank 3.
-    let (a, b, c) = (m / 10, m / 10 + 3 * m / 10, m / 10 + 5 * m / 10);
-    registers[a..b].fill(1);
-    registers[b..c].fill(2);
-    registers[c..].fill(3);
-    let k = |j: u8| registers.iter().filter(|&&r| r >= j).count() as f64 / m as f64;
-    assert!(k(1) > 0.5 && k(2) > 0.5 && k(3) <= 0.5, "fixture levels");
-    let expected = (1.0 - k(3)).ln() / (1.0 - 1.0 / (4.0 * m as f64)).ln();
-    let estimate = level_linear_counting_estimate(&registers);
-    assert!(
-        (estimate - expected).abs() <= 1e-9 * expected,
-        "{estimate} vs {expected}"
-    );
-}
-
-/// The certificate equals the oracle's value at pinned points (relative
-/// 1e-6), with and without a declared distinct bound. Today: no certificate.
-#[test]
-fn certified_failure_probability_matches_oracle() {
-    for (precision, relative_error, bound, oracle) in [
-        (10, 0.2, None, 0.04277025610933796),
-        (12, 0.1, None, 0.0782236441447263),
-        (14, 0.05, None, 0.17498260100323543),
-        (15, 0.05, None, 0.01576450776312245),
-        (16, 0.05, None, 0.00012841299476258896),
-        (17, 0.05, None, 9.164376352186113e-09),
-        (18, 0.02, None, 0.004201571580503996),
-        (17, 0.05, Some(16_384), 9.269928574751048e-18),
-        (17, 0.05, Some(100_000), 9.164376352186113e-09),
-        (18, 0.005, None, 1.0),
-    ] {
-        let delta = certified_failure_probability(precision, relative_error, bound);
-        assert!(
-            (delta - oracle).abs() <= 1e-6 * oracle,
-            "p={precision} eps={relative_error} bound={bound:?}: {delta} vs oracle {oracle}"
-        );
+fn dense_estimate_is_the_classic_estimate() {
+    let items = 0..100_000u64;
+    let state = build::<HllRegistersP12>(items.clone());
+    let mut classic = HyperLogLogImpl::<Classic, HllRegistersP12>::new();
+    for item in items {
+        classic.update(&DataInput::U64(item));
     }
+    assert_eq!(state.dense_registers(), Some(classic.registers_as_slice()));
+    assert_eq!(state.estimate() as usize, classic.estimate());
 }
 
-/// H3 soundness: for p 10, ε 0.2 (certificate 0.0428 by the oracle) the
-/// empirical rate of |N̂ − N| > εN over 20,000 seeded trials stays within the
-/// certificate plus 3 binomial standard deviations, at N ∈ {T+1, m/2, m, 4m,
-/// 64m}. (Plan change: ε 0.1 at p 10 certifies only 0.83, which no trial
-/// count could refute; ε 0.2 is where the certificate is informative.)
+/// Today's dense classic bytes (`0x01 0x01`) decode as a dense state with
+/// the same registers, and re-encode to the same bytes.
 #[test]
-fn certified_bound_holds_by_monte_carlo() {
-    const TRIALS: u64 = 20_000;
-    let (precision, relative_error) = (10u32, 0.2);
-    let m = 1u64 << precision;
-    let certificate = certified_failure_probability(precision, relative_error, None);
-    assert!(
-        certificate < 0.05,
-        "the certificate at p 10, ε 0.2 is informative (oracle 0.0428), got {certificate}"
-    );
-    let slack = 3.0 * (certificate * (1.0 - certificate) / TRIALS as f64).sqrt();
-    let mut rng = SplitMix64(0x5EED_0001);
-    for distinct in [m / 8 + 1, m / 2, m, 4 * m, 64 * m] {
-        let mut failures = 0u64;
-        for _ in 0..TRIALS {
-            let mut state = P10::new();
-            for _ in 0..distinct {
-                state.update_with_hash(rng.next());
-            }
-            let n = distinct as f64;
-            if (state.estimate() - n).abs() > relative_error * n {
-                failures += 1;
-            }
-        }
-        let rate = failures as f64 / TRIALS as f64;
-        assert!(
-            rate <= certificate + slack,
-            "N={distinct}: empirical {rate} > certified {certificate} + {slack}"
-        );
+fn decodes_todays_dense_classic_bytes() {
+    let mut classic = HyperLogLogImpl::<Classic, HllRegistersP12>::new();
+    for item in 0..20u64 {
+        classic.update(&DataInput::U64(item));
     }
+    let bytes = classic.to_asapv1().unwrap();
+    let state = P12::from_asapv1(&bytes).unwrap();
+    assert!(!state.is_sparse(), "classic bytes carry no hash set");
+    assert_eq!(state.dense_registers(), Some(classic.registers_as_slice()));
+    assert_eq!(state.to_asapv1().unwrap(), bytes);
 }
 
 /// H6: bytes are the header plus 8 per distinct item, capped at the 2^p

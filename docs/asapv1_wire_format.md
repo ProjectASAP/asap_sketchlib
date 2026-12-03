@@ -185,6 +185,7 @@ This registry is the master list of algorithms still to design payloads for, and
 | `0x01 0x02` | HLL | Ertl-MLE ("Datafusion") | Section 3.1 | implemented |
 | `0x01 0x03` | HLL | HIP with `hip_kxq0` / `hip_kxq1` | Section 3.1 | retired: decoded (`hip_kxq0` / `hip_kxq1` dropped), never encoded |
 | `0x01 0x04` | HLL | HIP | Section 3.1 | implemented |
+| `0x01 0x05` | HLL | Classic, sparse phase (exact hash set) | Section 3.1 | implemented (Rust) |
 | `0x01 0x81` | HLL | Classic delta | Section 3.23 | implemented |
 | `0x01 0x82` | HLL | Ertl-MLE delta | Section 3.23 | implemented |
 | `0x02 0x00` | Count-Min | Count-Min | Section 3.2 | implemented |
@@ -440,7 +441,7 @@ Per sketch. **Raw state only**, a **positional msgpack array** in the order its 
 - No field derivable from another (no HLL `precision`; no CMS `l1`/`l2`, which are `sum(count)` / `sum(count^2)` and are recomputed on decode; no CountSketchWithL2Norm or UnivMon-layer `l2`, which is each row's `sum(counts[row]^2)` saturated at `i64::MAX` and is recomputed on decode, §3.19). Nothing derivable rides the wire.
 - msgpack array (positional), never a keyed map. The exact msgpack types are in "Wire encoding rules".
 
-### 3.1: HLL payload (`0x01 0x01` / `0x01 0x02` / `0x01 0x04`)
+### 3.1: HLL payload (`0x01 0x01` / `0x01 0x02` / `0x01 0x04` / `0x01 0x05`)
 
 The variant is in `kind_id`, precision is in the metadata (and equals `log2(register count)`), so the only real state is the register bytes (plus the running estimate for HIP).
 
@@ -458,6 +459,14 @@ The variant is in `kind_id`, precision is in the metadata (and equals `log2(regi
 | 1 | `hip_est` | f64 | the running HIP estimate |
 
 **`hip_est` is carried, `kxq0` / `kxq1` are not.** HIP adds `2^precision / (kxq0 + kxq1)` to `hip_est` each time an insert raises a register, so the estimate depends on the order the registers rose in and no walk of the registers reproduces it. `kxq0` and `kxq1` are the sums of `2^-r` over the registers `r` below 32 and over those of 32 or more; a decoder recomputes them from the registers. Every term is a power of two, so every partial sum is a multiple of the smallest term: `kxq0` is exact for precision up to 22 and `kxq1` at every precision. Within that bound the recomputed values equal the ones the encoder kept incrementally, bit for bit, and a decoded sketch that keeps inserting reaches the same `hip_est` as one that never left memory.
+
+**Classic, sparse phase** (`0x01 0x05`), written by `HyperLogLogSparse` while it holds at most `2^precision / 8` distinct item hashes; past that it is dense and writes `0x01 0x01` (the same bytes a classic sketch with those registers writes), and its decoder also accepts `0x01 0x01`. Metadata is the Classic metadata (no admission rate: the state admits every update).
+
+| Pos | Field | Type | Notes |
+| ----- | ------- | ------ | ------- |
+| 0 | `hashes` | bin | the distinct 64-bit item hashes (`canonical_seed_index` hash), each little-endian, strictly ascending; at most `2^precision / 8` of them |
+
+A decoder rejects a bin whose length is not a multiple of 8, more than `2^precision / 8` hashes, or hashes not strictly ascending.
 
 **The retired `0x01 0x03`.** It carried `hip_kxq0` and `hip_kxq1` as two f64 fields between `registers` and `hip_est` (four fields in all). A decoder still accepts it, reads the two sums as float64 (Section 4) and drops them for the recomputed ones, and the result re-encodes as `0x01 0x04`. Nothing encodes `0x01 0x03`; per Q-VER the id is never reused. HIP has no delta kind.
 
