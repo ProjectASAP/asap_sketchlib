@@ -51,6 +51,10 @@ pub(crate) const UNIFORM_SAMPLING: &[u8] = &[0x0d, 0x00];
 pub(crate) const KMV: &[u8] = &[0x0e, 0x00];
 /// UnivMon: the layers' counters and heaps, without `l2` (spec §3.15).
 pub(crate) const UNIVMON: &[u8] = &[0x10, 0x01];
+/// UnivMon whose layers draw one key hash per block of rows: the `0x10 0x01`
+/// pyramid, with metadata naming the rows per hash and every block's seed
+/// (spec §3.15).
+pub(crate) const UNIVMON_KEY_HASH_BLOCKS: &[u8] = &[0x10, 0x02];
 /// Retired UnivMon kind that also carried the layers' `l2` accumulators:
 /// decoded, with `l2` dropped and recomputed, and never encoded.
 pub(crate) const UNIVMON_CARRYING_L2: &[u8] = &[0x10, 0x00];

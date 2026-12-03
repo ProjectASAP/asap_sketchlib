@@ -218,6 +218,7 @@ This registry is the master list of algorithms still to design payloads for, and
 | `0x0f 0x00` | HashSketchEnsemble | - | TBD | reserved / not designed |
 | `0x10 0x00` | UnivMon | Pyramid carrying `l2` | Section 3.15 | retired: decoded, `l2` dropped; never encoded |
 | `0x10 0x01` | UnivMon | Pyramid | Section 3.15 | implemented |
+| `0x10 0x02` | UnivMon | Pyramid whose rows span several key hashes | Section 3.15 | implemented |
 | `0x11 0x00` | Two-tier UnivMon (`UnivMonTwoTier`) | Two-tier pyramid carrying `l2` | Section 3.16 | retired: decoded, `l2` dropped; never encoded |
 | `0x11 0x01` | Two-tier UnivMon (`UnivMonTwoTier`) | Two-tier pyramid | Section 3.16 | implemented |
 | `0x12 0x00` | NitroBatch | - | TBD | reserved / not designed |
@@ -1037,7 +1038,7 @@ KMV carries the **hash-spec group** — it hashes, and a consumer must reproduce
 
 The encode side enforces rules 3 and 4 as well, and rejects a sketch holding the same digest twice. It also rejects a sketch whose `k` disagrees with the retained heap's own bound: `k` and the heap are both public fields, so an out-of-step pair is constructible, and it would put a retention bound on the wire that the sketch it came from was not keeping — the treatment Elastic gives `heavy_buckets` (§3.11). So the format never emits bytes it would refuse to read back.
 
-### 3.15: UnivMon payload (`0x10 0x01`; retired `0x10 0x00`)
+### 3.15: UnivMon payload (`0x10 0x01`, `0x10 0x02`; retired `0x10 0x00`)
 
 `UnivMon` is a pyramid of `layers` layers, each a `CountSketchWithL2Norm` (§3.19) of `rows x cols` plus an `TopKHeap` of capacity `heap_size`. Every layer has the same dimensions and the same heap capacity, and layer `i` hashes at seed index `i`, so all of that is metadata or derived and the payload is the layers' raw state:
 
@@ -1056,6 +1057,8 @@ The layers' L2 accumulators are not carried: each is its row's sum of squared co
 **A layer's `CountSketchWithL2Norm` is inlined, not nested.** The layer's `counts` are appended to the outer sketch's own positional arrays, and its `rows` / `cols` / `seed_index` come from the outer metadata plus the layer's position. No nested envelope, magic, version or metadata map is emitted per layer.
 
 **Metadata vs payload.** `layers`, `rows`, `cols` and `heap_size` are `new`'s four arguments — configuration that shapes the payload, so the descriptor carries them and every derived length is checked rather than re-stored. `key_type` is a structural param in the §3.5 sense: it fixes the element type of `keys`, and the payload cannot be read without it. One `key_type` covers every layer; a pyramid whose layers mix `OwnedDataInput` variants has no single one and fails to serialize, as a Space-Saving summary does. Structural-param order is `layers, rows, cols, heap_size, key_type`.
+
+**Rows past one key hash (`0x10 0x02`).** A row reads its column from a `ceil_log2(cols)`-bit slice and its sign from one bit of a 128-bit key hash, so one hash serves `rows_per_key_hash = floor(128 / (ceil_log2(cols) + 1))` rows. A pyramid with more rows than that, or more than `MATRIX_MAX_ROWS` (20), cuts each layer's rows into blocks of `rows_per_key_hash`: block `b` of layer `i` hashes the key at seed index `i + 20 b` (seed `seed_list[i] * (b + 1) + b`, wrapping `u64`) and places its rows exactly as block 0 does, so every row is an independent draw. Such a pyramid is kind `0x10 0x02`: the payload above unchanged, and metadata version 2 = the `0x10 0x01` map followed by `rows_per_key_hash` (u32) and `key_hash_seeds` (array of u64: every layer's block seeds, layer-major, block 0 first). `1 <= rows <= UNIVMON_MAX_ROWS` (64). A decoder refuses seeds other than these. Every pyramid within one hash and 20 rows is still `0x10 0x01`, byte for byte.
 
 UnivMon carries the hash-spec group — it hashes, and a consumer must reproduce that hash to query a key — but carries **no seed-index key**. It hashes the bottom-layer finder at `UNIVMON_BOTTOM_LAYER_SEED_INDEX` unconditionally: a fixed part of the algorithm, not a profile choice, exactly as Space-Saving's index 0 is (§3.5). The per-layer counter seed index *is* a real value, but it equals the layer's position, so it is derived and not stored, and the encoder rejects a layer whose seed index is not its position. `UnivMon` has no hasher type parameter, so its metadata is derived from `DefaultXxHasher`'s `HashProfile` — read live, never hardcoded — and a custom-profile envelope is different bytes and is rejected on decode.
 

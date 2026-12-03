@@ -26,8 +26,8 @@ use crate::asapv1::envelope;
 use crate::asapv1::kind;
 use crate::asapv1::kind::{UNIVMON_TWO_TIER, UNIVMON_TWO_TIER_CARRYING_L2};
 use crate::sketch_framework::univmon::wire::{
-    check_layers, decode_pyramid, encode_pyramid, pyramid_key_type, pyramid_state, rebuild_layers,
-    update_mode_of, update_mode_tag,
+    KeyHashLayout, check_layers, decode_pyramid, encode_pyramid, pyramid_key_type, pyramid_state,
+    rebuild_layers, update_mode_of, update_mode_tag,
 };
 use crate::sketches::countminsketch_heap::heap_wire::check_empty_key_type;
 use crate::{DefaultXxHasher, HashProfile};
@@ -178,6 +178,7 @@ impl UnivMonTwoTier {
             self.total_weight,
             update_mode_tag(self.update_mode),
             &self.candidate_complete,
+            KeyHashLayout::OneKeyHash,
         )?;
         let key_type = pyramid_key_type(&state.entries)?;
         let metadata = rmp_serde::to_vec_named(&univmon_two_tier_metadata::<DefaultXxHasher>(
@@ -259,7 +260,7 @@ impl UnivMonTwoTier {
         // payload's `counts` before any matrix is built.
         let geometry = geometry_of(layers, &layout);
         let (layer_sketches, layer_heaps, candidate_complete, bucket_size, mode_tag) =
-            rebuild_layers(&geometry, heap_size, decoded)?;
+            rebuild_layers(&geometry, heap_size, decoded, KeyHashLayout::OneKeyHash)?;
         Ok(UnivMonTwoTier {
             layer_sketches,
             layer_heaps,

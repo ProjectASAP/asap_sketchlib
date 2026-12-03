@@ -39,13 +39,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::asapv1::envelope;
 use crate::asapv1::kind;
-use crate::asapv1::kind::{UNIVMON, UNIVMON_CARRYING_L2};
+use crate::asapv1::kind::{UNIVMON, UNIVMON_CARRYING_L2, UNIVMON_KEY_HASH_BLOCKS};
 use crate::asapv1::wire_key::{WireBytes, WireString, exact_vec};
+use crate::common::hash::seed_for_index;
 use crate::sketches::countminsketch_heap::heap_wire::{
     EMPTY_KEY_TYPE, check_distinct_keys, check_empty_key_type, heap_entries, key_type_of,
     rebuild_heap,
 };
 use crate::sketches::countsketch_l2_norm::wire as l2_norm_wire;
+pub(crate) use crate::sketches::countsketch_l2_norm::wire::KeyHashLayout;
 use crate::{
     CountSketchWithL2Norm, DefaultXxHasher, HashProfile, OwnedDataInput, TopKHeap, Vector1D,
 };
@@ -95,6 +97,66 @@ pub(crate) fn univmon_metadata<H: HashProfile>(
         cols,
         heap_size,
         key_type: key_type.to_string(),
+    }
+}
+
+/// Metadata of kind `0x10 0x02` (metadata version 2), a msgpack **map** in
+/// this declaration order: the `0x10 0x01` fields, then the rows one 128-bit
+/// key hash serves (`rows_per_key_hash`) and the seed every block of every
+/// layer hashes the key with (`key_hash_seeds`, layer-major: layer `i`'s
+/// `ceil(rows / rows_per_key_hash)` seeds, block 0 first). Block `b` of
+/// layer `i` hashes at seed index `i + 20 b`; a decoder refuses any other
+/// seeds, because the counters were placed by those hashes.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UnivMonKeyHashBlocksMetadata {
+    pub(crate) metadata_version: u8,
+    pub(crate) hash_profile_id: String,
+    pub(crate) hash_algorithm: String,
+    pub(crate) seed_derivation: String,
+    pub(crate) input_encoding: String,
+    pub(crate) seed_list: Vec<u64>,
+    pub(crate) layers: u32,
+    pub(crate) rows: u32,
+    pub(crate) cols: u32,
+    pub(crate) heap_size: u32,
+    pub(crate) key_type: String,
+    pub(crate) rows_per_key_hash: u32,
+    pub(crate) key_hash_seeds: Vec<u64>,
+}
+
+/// Builds the `0x10 0x02` metadata of a pyramid of `layers` layers of
+/// `rows` x `cols` counters, with the seeds that shape hashes at.
+pub(crate) fn key_hash_blocks_metadata<H: HashProfile>(
+    layers: u32,
+    rows: u32,
+    cols: u32,
+    heap_size: u32,
+    key_type: &str,
+) -> UnivMonKeyHashBlocksMetadata {
+    let one_hash = univmon_metadata::<H>(layers, rows, cols, heap_size, key_type);
+    let rows_per_key_hash = CountSketchWithL2Norm::rows_per_key_hash(cols as usize);
+    let blocks = (rows as usize).div_ceil(rows_per_key_hash);
+    UnivMonKeyHashBlocksMetadata {
+        metadata_version: 2,
+        hash_profile_id: one_hash.hash_profile_id,
+        hash_algorithm: one_hash.hash_algorithm,
+        seed_derivation: one_hash.seed_derivation,
+        input_encoding: one_hash.input_encoding,
+        seed_list: one_hash.seed_list,
+        layers,
+        rows,
+        cols,
+        heap_size,
+        key_type: one_hash.key_type,
+        rows_per_key_hash: rows_per_key_hash as u32,
+        key_hash_seeds: (0..layers as usize)
+            .flat_map(|layer| {
+                (0..blocks).map(move |block| {
+                    seed_for_index(CountSketchWithL2Norm::key_hash_seed_index(layer, block))
+                })
+            })
+            .collect(),
     }
 }
 
@@ -243,6 +305,7 @@ pub(crate) fn pyramid_state<'a>(
     bucket_size: usize,
     update_mode: u8,
     candidate_complete: &[bool],
+    layout: KeyHashLayout,
 ) -> Result<PyramidState<'a>, RmpEncodeError> {
     let layers = geometry.len();
     if sketches.len() != layers || heaps.len() != layers {
@@ -288,7 +351,7 @@ pub(crate) fn pyramid_state<'a>(
         }
         state
             .counts
-            .extend_from_slice(l2_norm_wire::layer_state(counter)?);
+            .extend_from_slice(l2_norm_wire::layer_state(counter, layout)?);
         let entries = heap_entries(&heaps[layer]);
         check_distinct_keys(entries.iter().map(|(key, _)| *key))
             .map_err(|problem| RmpEncodeError::Syntax(format!("{problem} (layer {layer})")))?;
@@ -524,6 +587,7 @@ pub(crate) fn rebuild_layers(
     geometry: &[(usize, usize)],
     heap_size: usize,
     decoded: DecodedPyramid,
+    layout: KeyHashLayout,
 ) -> Result<DecodedLayers, RmpDecodeError> {
     let layers = geometry.len();
     let complain = |problem: String| RmpDecodeError::Uncategorized(problem);
@@ -541,7 +605,7 @@ pub(crate) fn rebuild_layers(
     }
     let mut cells = 0usize;
     for &(rows, cols) in geometry {
-        l2_norm_wire::check_dimensions(rows, cols).map_err(complain)?;
+        l2_norm_wire::check_dimensions(rows, cols, layout).map_err(complain)?;
         cells = cells
             .checked_add(rows.checked_mul(cols).ok_or_else(|| {
                 complain(format!("UnivMon layer geometry {rows}x{cols} overflows"))
@@ -578,6 +642,7 @@ pub(crate) fn rebuild_layers(
             cols,
             layer,
             &decoded.counts[cell..next_cell],
+            layout,
         )?);
         cell = next_cell;
         let run: Vec<(OwnedDataInput, i64)> = entries
@@ -600,11 +665,14 @@ pub(crate) fn rebuild_layers(
 // Wire serialization for UnivMon. `wire` is a descendant of the sketch module,
 // so this impl reads the private fields directly.
 impl UnivMon {
-    /// Serializes the pyramid into an ASAPv1 MessagePack envelope
-    /// (kind_id `0x10 0x01`). The metadata is derived from
-    /// [`DefaultXxHasher`]'s [`HashProfile`], the hasher UnivMon is built on.
+    /// Serializes the pyramid into an ASAPv1 MessagePack envelope: kind_id
+    /// `0x10 0x01` when every layer's rows fit one 128-bit key hash and
+    /// [`MATRIX_MAX_ROWS`](crate::common::MATRIX_MAX_ROWS), else `0x10 0x02`,
+    /// whose metadata also names each block's seed. The metadata is derived
+    /// from [`DefaultXxHasher`]'s [`HashProfile`], the hasher UnivMon is built on.
     ///
-    /// Fails when a structural parameter is zero, when a layer's geometry or
+    /// Fails when a structural parameter is zero, when the rows pass
+    /// [`UNIVMON_MAX_ROWS`](super::UNIVMON_MAX_ROWS), when a layer's geometry or
     /// seed index disagrees with the declared pyramid, when a layer's heap
     /// holds one wire key twice, when the heaps' keys mix `OwnedDataInput` variants
     /// or hold a 128-bit key, or when a structural parameter overflows its
@@ -613,6 +681,14 @@ impl UnivMon {
         check_univmon_dimensions(self.layers, self.rows, self.cols, self.heap_size)
             .map_err(RmpEncodeError::Syntax)?;
         check_layers("UnivMon", self.layers).map_err(RmpEncodeError::Syntax)?;
+        let layout =
+            if l2_norm_wire::check_dimensions(self.rows, self.cols, KeyHashLayout::OneKeyHash)
+                .is_ok()
+            {
+                KeyHashLayout::OneKeyHash
+            } else {
+                KeyHashLayout::KeyHashBlocks
+            };
         let geometry = vec![(self.rows, self.cols); self.layers];
         let state = pyramid_state(
             &self.layer_sketches,
@@ -621,6 +697,7 @@ impl UnivMon {
             self.total_weight,
             update_mode_tag(self.update_mode),
             &self.candidate_complete,
+            layout,
         )?;
         let key_type = pyramid_key_type(&state.entries)?;
         let field = |name: &str, value: usize| {
@@ -630,15 +707,28 @@ impl UnivMon {
                 ))
             })
         };
-        let metadata = rmp_serde::to_vec_named(&univmon_metadata::<DefaultXxHasher>(
+        let (layers, rows, cols, heap_size) = (
             field("layers", self.layers)?,
             field("rows", self.rows)?,
             field("cols", self.cols)?,
             field("heap_size", self.heap_size)?,
-            key_type,
-        ))?;
+        );
+        let (kind_id, metadata) = match layout {
+            KeyHashLayout::OneKeyHash => (
+                kind::UNIVMON,
+                rmp_serde::to_vec_named(&univmon_metadata::<DefaultXxHasher>(
+                    layers, rows, cols, heap_size, key_type,
+                ))?,
+            ),
+            KeyHashLayout::KeyHashBlocks => (
+                kind::UNIVMON_KEY_HASH_BLOCKS,
+                rmp_serde::to_vec_named(&key_hash_blocks_metadata::<DefaultXxHasher>(
+                    layers, rows, cols, heap_size, key_type,
+                ))?,
+            ),
+        };
         let payload = encode_pyramid(key_type, state)?;
-        Ok(envelope::encode(kind::UNIVMON, &metadata, &payload))
+        Ok(envelope::encode(kind_id, &metadata, &payload))
     }
 
     /// Deserializes a pyramid from an ASAPv1 MessagePack envelope. The shape
@@ -650,53 +740,91 @@ impl UnivMon {
     /// error rather than a panic, and no declared count sizes an allocation
     /// before the payload is measured against it.
     ///
-    /// Reads the current kind `0x10 0x01` and the retired `0x10 0x00`, whose
-    /// `l2` is read and dropped; either way the layers' L2 accumulators are
-    /// recomputed from their counters.
+    /// Reads the one-key-hash kind `0x10 0x01`, the key-hash-blocks kind
+    /// `0x10 0x02` (whose seeds must be the ones this build hashes each block
+    /// at) and the retired `0x10 0x00`, whose `l2` is read and dropped; every
+    /// way the layers' L2 accumulators are recomputed from their counters.
     pub fn from_asapv1(bytes: &[u8]) -> Result<Self, RmpDecodeError> {
         let (kind_id, metadata, payload) =
             envelope::split(bytes).map_err(RmpDecodeError::Uncategorized)?;
-        let carries_l2 = match kind_id {
-            kind::UNIVMON => false,
-            kind::UNIVMON_CARRYING_L2 => true,
+        let mismatch = || {
+            RmpDecodeError::Uncategorized("ASAPv1 UnivMon envelope: metadata mismatch".to_string())
+        };
+        let (carries_l2, layout, shape, key_type) = match kind_id {
+            kind::UNIVMON | kind::UNIVMON_CARRYING_L2 => {
+                let meta: UnivMonMetadata = envelope::decode_block(metadata)?;
+                if meta
+                    != univmon_metadata::<DefaultXxHasher>(
+                        meta.layers,
+                        meta.rows,
+                        meta.cols,
+                        meta.heap_size,
+                        &meta.key_type,
+                    )
+                {
+                    return Err(mismatch());
+                }
+                (
+                    kind_id == kind::UNIVMON_CARRYING_L2,
+                    KeyHashLayout::OneKeyHash,
+                    (meta.layers, meta.rows, meta.cols, meta.heap_size),
+                    meta.key_type,
+                )
+            }
+            kind::UNIVMON_KEY_HASH_BLOCKS => {
+                let meta: UnivMonKeyHashBlocksMetadata = envelope::decode_block(metadata)?;
+                // `layers` is checked before the seed list is sized from it.
+                check_layers("UnivMon", meta.layers as usize)
+                    .map_err(RmpDecodeError::Uncategorized)?;
+                if meta.rows as usize > super::UNIVMON_MAX_ROWS {
+                    return Err(RmpDecodeError::Uncategorized(format!(
+                        "UnivMon rows {} exceeds UNIVMON_MAX_ROWS {}",
+                        meta.rows,
+                        super::UNIVMON_MAX_ROWS
+                    )));
+                }
+                if meta
+                    != key_hash_blocks_metadata::<DefaultXxHasher>(
+                        meta.layers,
+                        meta.rows,
+                        meta.cols,
+                        meta.heap_size,
+                        &meta.key_type,
+                    )
+                {
+                    return Err(mismatch());
+                }
+                (
+                    false,
+                    KeyHashLayout::KeyHashBlocks,
+                    (meta.layers, meta.rows, meta.cols, meta.heap_size),
+                    meta.key_type,
+                )
+            }
             _ => {
                 return Err(RmpDecodeError::Uncategorized(format!(
-                    "UnivMon kind_id mismatch: stored {kind_id:?}, expected {UNIVMON:?} or the retired {UNIVMON_CARRYING_L2:?}"
+                    "UnivMon kind_id mismatch: stored {kind_id:?}, expected {UNIVMON:?}, {UNIVMON_KEY_HASH_BLOCKS:?} or the retired {UNIVMON_CARRYING_L2:?}"
                 )));
             }
         };
-        let meta: UnivMonMetadata = envelope::decode_block(metadata)?;
-        if meta
-            != univmon_metadata::<DefaultXxHasher>(
-                meta.layers,
-                meta.rows,
-                meta.cols,
-                meta.heap_size,
-                &meta.key_type,
-            )
-        {
-            return Err(RmpDecodeError::Uncategorized(
-                "ASAPv1 UnivMon envelope: metadata mismatch".to_string(),
-            ));
-        }
         let (layers, rows, cols, heap_size) = (
-            meta.layers as usize,
-            meta.rows as usize,
-            meta.cols as usize,
-            meta.heap_size as usize,
+            shape.0 as usize,
+            shape.1 as usize,
+            shape.2 as usize,
+            shape.3 as usize,
         );
         check_univmon_dimensions(layers, rows, cols, heap_size)
             .map_err(RmpDecodeError::Uncategorized)?;
         check_layers("UnivMon", layers).map_err(RmpDecodeError::Uncategorized)?;
-        let decoded = decode_pyramid(&meta.key_type, payload, carries_l2)?;
-        check_empty_key_type(&meta.key_type, decoded.entries.is_empty())
+        let decoded = decode_pyramid(&key_type, payload, carries_l2)?;
+        check_empty_key_type(&key_type, decoded.entries.is_empty())
             .map_err(RmpDecodeError::Uncategorized)?;
         // `check_layers` capped `layers` at UNIVMON_MAX_LAYERS, so this
         // geometry is small; `rebuild_layers` measures its cells against the
         // payload's `counts` before any matrix is built.
         let geometry = vec![(rows, cols); layers];
         let (layer_sketches, layer_heaps, candidate_complete, bucket_size, mode_tag) =
-            rebuild_layers(&geometry, heap_size, decoded)?;
+            rebuild_layers(&geometry, heap_size, decoded, layout)?;
         Ok(UnivMon {
             layer_sketches,
             layer_heaps,
@@ -823,8 +951,16 @@ mod tests {
     /// re-encodes to the same bytes.
     #[test]
     fn univmon_within_one_key_hash_keeps_the_one_hash_kind() {
-        for (rows, cols) in [(2, 16), (5, 2048), (5, 5_630_630), (10, 2048), (MATRIX_MAX_ROWS, 32)] {
-            let encoded = UnivMon::new(4, rows, cols, 2).to_asapv1().expect("serialize");
+        for (rows, cols) in [
+            (2, 16),
+            (5, 2048),
+            (5, 5_630_630),
+            (10, 2048),
+            (MATRIX_MAX_ROWS, 32),
+        ] {
+            let encoded = UnivMon::new(4, rows, cols, 2)
+                .to_asapv1()
+                .expect("serialize");
             assert_eq!(&encoded[7..10], &[2u8, 0x10, 0x01], "{rows}x{cols}");
         }
     }
@@ -867,7 +1003,9 @@ mod tests {
     /// block at is refused: its counters were placed by other hashes.
     #[test]
     fn univmon_key_hash_blocks_rejects_other_seeds() {
-        let encoded = UnivMon::new(16, 21, 2048, 2).to_asapv1().expect("serialize");
+        let encoded = UnivMon::new(16, 21, 2048, 2)
+            .to_asapv1()
+            .expect("serialize");
         let (_, metadata, payload) = envelope::split(&encoded).expect("split");
         let mut meta: UnivMonKeyHashBlocksMetadata = from_slice(metadata).expect("metadata");
         meta.key_hash_seeds[4] ^= 1;

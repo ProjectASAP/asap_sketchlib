@@ -12,6 +12,20 @@ signals a backwards-compatible change.
 
 ### Added
 
+- **UnivMon rows past one 128-bit key hash**: `UnivMon::new` /
+  `CountSketchWithL2Norm::with_dimensions_and_seed_index` take any
+  `rows x cols`. Rows are cut into blocks of
+  `CountSketchWithL2Norm::rows_per_key_hash(cols)`; block `b` hashes at seed
+  index `seed_index + 20 b` (`key_hash_seed_index`), so every row stays an
+  independent draw and L2's failure probability falls exponentially in the
+  rows at any column count. One-hash shapes hash as before. New ASAPv1 kind
+  `0x10 0x02` (metadata v2 adds `rows_per_key_hash` and `key_hash_seeds`) for
+  pyramids past one hash or 20 rows, up to `UNIVMON_MAX_ROWS` (64); `0x10 0x01`
+  states are unchanged and still decode. `key_hash_seeds()` and
+  `key_hash_blocks()` on `CountSketchWithL2Norm`; merging requires equal seeds.
+  The `*_with_hash` methods, OctoSketch workers, `UnivMonTwoTier`'s and Hydra's
+  encodings and the standalone `0x19 0x01` encoding still take one-hash shapes.
+
 - **Zero-copy sketch views** (`views` module): `DdSketch`, `Kll<f64>` and
   `CountMinF64` write `to_view_bytes` (little-endian fixed fields, 8-byte
   aligned arrays; DDSketch bucket counts at the narrowest of `u8`/`u16`/`u32`/`u64`

@@ -87,10 +87,19 @@ impl Default for UnivMon {
 /// its keys and of the other layers' hashes, so no layer may hash at the
 /// finder's seed. Layers `0..UNIVMON_BOTTOM_LAYER_SEED_INDEX` are exactly the seeds below
 /// the finder. (The finder's bits are read by shifting a 64-bit hash right by
-/// up to `layers - 1`, which this cap also keeps in range.)
+/// up to `layers - 1`, which this cap also keeps in range.) A layer whose rows
+/// span several key hashes hashes block `b` at seed index `i + 20 b`
+/// ([`CountSketchWithL2Norm::key_hash_seed_index`]), which is never `19 mod 20`,
+/// so no block shares a seed with another layer's block or with the finder.
 pub const UNIVMON_MAX_LAYERS: usize = UNIVMON_BOTTOM_LAYER_SEED_INDEX;
 
 const _: () = assert!(UNIVMON_BOTTOM_LAYER_SEED_INDEX < SEED_LIST.len() && UNIVMON_MAX_LAYERS < 64);
+
+/// Most rows a UnivMon layer may hold in an ASAPv1 state. A layer within
+/// one 128-bit key hash and [`MATRIX_MAX_ROWS`](crate::common::MATRIX_MAX_ROWS)
+/// rows encodes as kind `0x10 0x01`; any other layer up to this many rows as
+/// `0x10 0x02`, which names each block's seed.
+pub const UNIVMON_MAX_ROWS: usize = 64;
 
 /// How much of the stream reached an aggregator being fed `UnivMonCellDelta`s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,10 +136,15 @@ impl UnivMon {
     /// the shapes this accepts. `Err` names the broken rule; the rules are in
     /// `docs/api/api_univmon.md`.
     ///
-    /// More than [`MATRIX_MAX_ROWS`](crate::common::MATRIX_MAX_ROWS) rows pass:
-    /// such a pyramid builds and works in memory, but
-    /// [`to_asapv1`](Self::to_asapv1) refuses it. A caller that needs an
-    /// encodable state must also check `rows <= MATRIX_MAX_ROWS`.
+    /// Rows and columns are not bound by one 128-bit key hash: a layer whose
+    /// rows need more bits draws one hash per block of rows
+    /// ([`CountSketchWithL2Norm::with_dimensions_and_seed_index`]), so every
+    /// row stays an independent draw.
+    ///
+    /// More than [`UNIVMON_MAX_ROWS`] rows pass: such a pyramid builds and
+    /// works in memory, but [`to_asapv1`](Self::to_asapv1) refuses it. A
+    /// caller that needs an encodable state must also check
+    /// `rows <= UNIVMON_MAX_ROWS`.
     pub fn check_shape(
         heap_size: usize,
         rows: usize,
@@ -139,7 +153,6 @@ impl UnivMon {
     ) -> Result<(), String> {
         wire::check_univmon_dimensions(layers, rows, cols, heap_size)?;
         wire::check_layers("UnivMon", layers)?;
-        CountSketchWithL2Norm::check_hash_bits(rows, cols)?;
         rows.checked_mul(cols)
             .and_then(|cells| cells.checked_mul(layers))
             .map(|_| ())
@@ -790,6 +803,26 @@ mod tests {
         }
         let distinct: HashSet<usize> = seeds.iter().copied().collect();
         assert_eq!(distinct.len(), seeds.len(), "two layers share a seed");
+    }
+
+    /// Every block of every layer of the deepest, widest-row pyramid hashes
+    /// at its own seed, never the finder's.
+    #[test]
+    fn key_hash_block_seeds_are_distinct_and_never_the_layer_finder() {
+        use crate::common::hash::seed_for_index;
+        let deepest = UnivMon::new(4, UNIVMON_MAX_ROWS, 4096, UNIVMON_MAX_LAYERS);
+        let seeds: Vec<u64> = (0..UNIVMON_MAX_LAYERS)
+            .flat_map(|layer| deepest.layer_sketches[layer].key_hash_seeds())
+            .collect();
+        // 64 rows of 12 + 1 bits: 9 rows per hash, 8 blocks per layer.
+        assert_eq!(seeds.len(), UNIVMON_MAX_LAYERS * 8);
+        let finder = seed_for_index(UNIVMON_BOTTOM_LAYER_SEED_INDEX);
+        assert!(
+            !seeds.contains(&finder),
+            "a block hashes at the finder seed"
+        );
+        let distinct: HashSet<u64> = seeds.iter().copied().collect();
+        assert_eq!(distinct.len(), seeds.len(), "two blocks share a seed");
     }
 
     /// Layer `UNIVMON_BOTTOM_LAYER_SEED_INDEX` would hash at the finder's own seed.

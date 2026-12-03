@@ -11,6 +11,7 @@
 use crate::common::structures::matrix_storage::RowEstimates;
 use std::marker::PhantomData;
 
+use crate::common::hash::{SEED_LIST, seed_for_index};
 use crate::common::structures::matrix_storage::cols_mask_bits;
 use crate::octo_delta::CountSketchCellDelta;
 use crate::{
@@ -75,15 +76,19 @@ impl CountSketchWithL2Norm {
         )
     }
 
-    /// Checks that a `rows` x `cols` `CountSketchWithL2Norm` fits its one 128-bit key hash.
+    /// Checks that a `rows` x `cols` `CountSketchWithL2Norm` fits one 128-bit key hash.
     ///
     /// Row `r` reads its column from bits `[r * mask_bits, (r + 1) * mask_bits)`
     /// and its sign from bit `127 - r`, where `mask_bits = cols_mask_bits(cols)`.
     /// Each row therefore claims `mask_bits + 1` bits, and the fields are in range
     /// and pairwise disjoint (so every column and sign is an independent hash
-    /// draw) exactly while `rows * (mask_bits + 1) <= 128`. Past that, deep rows'
-    /// columns reuse shallow rows' sign bits, and from `rows * mask_bits >= 128`
-    /// the shift runs off the hash.
+    /// draw) exactly while `rows * (mask_bits + 1) <= 128`.
+    ///
+    /// The sketch itself takes any shape: past one hash its rows are cut into
+    /// [`rows_per_key_hash`](Self::rows_per_key_hash) blocks, each with its own
+    /// hash. This check is for the layouts that read one hash per key: the
+    /// `0x19 0x01` / `0x10 0x01` encodings, OctoSketch workers and the
+    /// `*_with_hash` methods.
     pub(crate) fn check_hash_bits(rows: usize, cols: usize) -> Result<(), String> {
         let mask_bits = cols_mask_bits(cols.max(1)) as usize;
         let bits_required = mask_bits.saturating_add(1).saturating_mul(rows);
@@ -94,6 +99,20 @@ impl CountSketchWithL2Norm {
             ));
         }
         Ok(())
+    }
+
+    /// Rows one 128-bit key hash serves at `cols` columns: each row spends
+    /// `cols_mask_bits(cols)` column bits and one sign bit. At least 1.
+    pub fn rows_per_key_hash(cols: usize) -> usize {
+        128 / (cols_mask_bits(cols.max(1)) as usize + 1)
+    }
+
+    /// Seed index block `block` of a sketch at `seed_index` hashes at:
+    /// `seed_index + SEED_LIST.len() * block`, so block 0 is the sketch's own
+    /// seed index and every `(seed_index, block)` below `SEED_LIST.len()`
+    /// seed indexes gets its own seed ([`seed_for_index`]).
+    pub const fn key_hash_seed_index(seed_index: usize, block: usize) -> usize {
+        seed_index + SEED_LIST.len() * block
     }
 
     /// Column and sign `CountSketchWithL2Norm` uses for `row`, given its 128-bit key hash.
@@ -126,14 +145,13 @@ impl<H: SketchHasher> CountSketchWithL2Norm<H> {
 
     /// Creates a sketch with the requested dimensions and a custom seed offset.
     ///
-    /// # Panics
-    ///
-    /// When `rows * (cols_mask_bits(cols) + 1) > 128`: the rows' column and
-    /// sign fields would overlap in the one 128-bit key hash.
+    /// Any shape builds. The rows are cut into blocks of
+    /// [`CountSketchWithL2Norm::rows_per_key_hash`]; block `b` hashes the key
+    /// at seed index [`CountSketchWithL2Norm::key_hash_seed_index`]`(seed_index, b)`
+    /// and slices that 128-bit hash into its rows' disjoint column and sign
+    /// fields, so rows in one block are independent draws of one hash and
+    /// rows in different blocks draw different hashes.
     pub fn with_dimensions_and_seed_index(rows: usize, cols: usize, seed_index: usize) -> Self {
-        if let Err(problem) = CountSketchWithL2Norm::check_hash_bits(rows, cols) {
-            panic!("{problem}");
-        }
         CountSketchWithL2Norm {
             counts: Vector2D::filled(rows, cols, 0),
             row_l2_squared: Vector1D::filled(rows, 0),
@@ -175,7 +193,8 @@ impl<H: SketchHasher> CountSketchWithL2Norm<H> {
             "dimension mismatch while merging CountSketchWithL2Norm sketches"
         );
         assert_eq!(
-            self.seed_index, other.seed_index,
+            self.key_hash_seeds(),
+            other.key_hash_seeds(),
             "seed mismatch while merging CountSketchWithL2Norm sketches"
         );
 
@@ -194,15 +213,75 @@ impl<H: SketchHasher> CountSketchWithL2Norm<H> {
         self.row_l2_squared.fill(0);
     }
 
-    /// Inserts with hash optimization - computes hash once and reuses it.
-    /// due to the limitation of seeds, use fast_insert only
-    pub fn update_weighted(&mut self, val: &DataInput, c: i64) {
-        let hashed_val = H::hash128_seeded(self.seed_index, val);
-        self.update_weighted_with_hash(hashed_val, c);
+    /// Key hashes one update draws: `ceil(rows / rows_per_key_hash)`.
+    pub fn key_hash_blocks(&self) -> usize {
+        self.rows
+            .div_ceil(128 / (self.counts.mask_bits() as usize + 1))
     }
 
-    /// Inserts with hash optimization using precomputed hash value.
+    /// The seed each block of rows hashes the key with, block 0 first. Two
+    /// sketches merge only when these are equal.
+    pub fn key_hash_seeds(&self) -> Vec<u64> {
+        (0..self.key_hash_blocks())
+            .map(|block| {
+                seed_for_index(CountSketchWithL2Norm::key_hash_seed_index(
+                    self.seed_index,
+                    block,
+                ))
+            })
+            .collect()
+    }
+
+    /// Calls `visit(row, col, sign)` for every row's cell of `val` in a
+    /// `rows` x `cols` sketch at `seed_index`, hashing once per block of rows.
+    /// Takes the shape by value so `visit` may write the sketch.
+    #[inline(always)]
+    fn for_each_cell(
+        (rows, cols, seed_index): (usize, usize, usize),
+        mask_bits: u32,
+        val: &DataInput,
+        mut visit: impl FnMut(usize, usize, i64),
+    ) {
+        let per_hash = 128 / (mask_bits as usize + 1);
+        let mut first = 0;
+        let mut block = 0;
+        while first < rows {
+            let hashed = H::hash128_seeded(
+                CountSketchWithL2Norm::key_hash_seed_index(seed_index, block),
+                val,
+            );
+            for row in first..rows.min(first + per_hash) {
+                let (col, sign) =
+                    CountSketchWithL2Norm::cell_for_row(hashed, row - first, cols, mask_bits);
+                visit(row, col, sign);
+            }
+            first += per_hash;
+            block += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn shape(&self) -> (usize, usize, usize) {
+        (self.rows, self.cols, self.seed_index)
+    }
+
+    /// Inserts one weighted update, one key hash per block of rows.
+    pub fn update_weighted(&mut self, val: &DataInput, c: i64) {
+        let mask_bits = self.counts.mask_bits();
+        Self::for_each_cell(self.shape(), mask_bits, val, |row, col, sign| {
+            let old_value = self.counts.query_one_counter(row, col);
+            self.write_counter(row, col, old_value + sign * c);
+        });
+    }
+
+    /// Inserts using a precomputed hash value at `seed_index`.
+    ///
+    /// # Panics
+    ///
+    /// When the rows need more than one key hash
+    /// ([`CountSketchWithL2Norm::check_hash_bits`]).
     pub fn update_weighted_with_hash(&mut self, hashed_val: u128, weight: i64) {
+        self.assert_one_key_hash();
         let mask_bits = self.counts.mask_bits();
         for i in 0..self.rows {
             let (idx, sign_bit) =
@@ -210,6 +289,17 @@ impl<H: SketchHasher> CountSketchWithL2Norm<H> {
             let old_value = self.counts.query_one_counter(i, idx);
             self.write_counter(i, idx, old_value + sign_bit * weight);
         }
+    }
+
+    #[inline(always)]
+    fn assert_one_key_hash(&self) {
+        assert!(
+            self.key_hash_blocks() == 1,
+            "CountSketchWithL2Norm {}x{} hashes one key {} times; a precomputed hash serves one block",
+            self.rows,
+            self.cols,
+            self.key_hash_blocks()
+        );
     }
 
     /// Writes one counter and carries the row's accumulator with it in O(1):
@@ -247,9 +337,15 @@ impl<H: SketchHasher> CountSketchWithL2Norm<H> {
     /// Update and estimate with hash optimization.
     /// due to the limitation of seeds, use fast_insert only
     pub fn update_weighted_and_estimate(&mut self, val: &DataInput, weight: i64) -> f64 {
-        let hashed_val = H::hash128_seeded(self.seed_index, val);
-        self.update_weighted_with_hash(hashed_val, weight);
-        self.estimate_with_hash(hashed_val)
+        let mask_bits = self.counts.mask_bits();
+        let mut estimates = RowEstimates::with_capacity(self.rows);
+        Self::for_each_cell(self.shape(), mask_bits, val, |row, col, sign| {
+            let new_value = self.counts.query_one_counter(row, col) + sign * weight;
+            self.write_counter(row, col, new_value);
+            estimates.push((sign * new_value) as f64);
+        });
+        crate::analytics::ops::add(self.rows);
+        compute_median_inline_f64(&mut estimates[..])
     }
 
     /// Returns the median estimate of the squared L2 norm across rows.
@@ -271,13 +367,27 @@ impl<H: SketchHasher> CountSketchWithL2Norm<H> {
     /// Returns the frequency estimate with hash optimization.
     /// due to the limitation of seeds, use fast_insert only
     pub fn estimate(&self, val: &DataInput) -> f64 {
-        let hashed_val = H::hash128_seeded(self.seed_index, val);
-        self.estimate_with_hash(hashed_val)
+        let mut estimates = RowEstimates::with_capacity(self.rows);
+        Self::for_each_cell(
+            self.shape(),
+            self.counts.mask_bits(),
+            val,
+            |row, col, sign| {
+                estimates.push((sign * self.counts.query_one_counter(row, col)) as f64)
+            },
+        );
+        crate::analytics::ops::add(self.rows);
+        compute_median_inline_f64(&mut estimates[..])
     }
 
-    /// Returns the frequency estimate using precomputed hash value.
-    /// due to the limitation of seeds, use fast_insert only
+    /// Returns the frequency estimate using a precomputed hash value at
+    /// `seed_index`.
+    ///
+    /// # Panics
+    ///
+    /// When the rows need more than one key hash.
     pub fn estimate_with_hash(&self, hashed_val: u128) -> f64 {
+        self.assert_one_key_hash();
         let mask_bits = self.counts.mask_bits() as usize;
         let mask = (1u128 << mask_bits) - 1;
         let mut lst = RowEstimates::with_capacity(self.rows);
@@ -307,7 +417,12 @@ mod tests_count_l2_hh {
 
     /// The cells `key` lands in, row by row, read from the sketch after a
     /// single unit update of `key` into an empty sketch.
-    fn touched_cells(rows: usize, cols: usize, seed_index: usize, key: &DataInput) -> Vec<(usize, i64)> {
+    fn touched_cells(
+        rows: usize,
+        cols: usize,
+        seed_index: usize,
+        key: &DataInput,
+    ) -> Vec<(usize, i64)> {
         let mut sketch: CountSketchWithL2Norm =
             CountSketchWithL2Norm::with_dimensions_and_seed_index(rows, cols, seed_index);
         sketch.update_weighted(key, 1);
@@ -343,7 +458,11 @@ mod tests_count_l2_hh {
                     CountSketchWithL2Norm::cell_for_row(hash, row % rows_per_hash, cols, mask_bits)
                 })
                 .collect();
-            assert_eq!(touched_cells(rows, cols, seed_index, &key), expected, "key {id}");
+            assert_eq!(
+                touched_cells(rows, cols, seed_index, &key),
+                expected,
+                "key {id}"
+            );
         }
     }
 
@@ -370,7 +489,10 @@ mod tests_count_l2_hh {
         }
         let expected = pairs as f64 / cols as f64;
         assert!(pairs > 40_000, "{pairs} colliding pairs");
-        assert!((both as f64) < 4.0 * expected + 10.0, "{both} of {pairs} pairs also collide in row 9 (expected about {expected:.1})");
+        assert!(
+            (both as f64) < 4.0 * expected + 10.0,
+            "{both} of {pairs} pairs also collide in row 9 (expected about {expected:.1})"
+        );
     }
 
     /// The rows' bound holds at 21 rows: over random streams the median row
@@ -422,7 +544,10 @@ mod tests_count_l2_hh {
         assert_eq!(left.as_storage().as_slice(), both.as_storage().as_slice());
         assert_eq!(left.l2(), both.l2());
         for id in 0..500u64 {
-            assert_eq!(left.estimate(&DataInput::U64(id)), both.estimate(&DataInput::U64(id)));
+            assert_eq!(
+                left.estimate(&DataInput::U64(id)),
+                both.estimate(&DataInput::U64(id))
+            );
         }
     }
 
