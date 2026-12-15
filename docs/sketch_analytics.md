@@ -770,7 +770,7 @@ A query takes the median over rows, which fails with probability `P_med(d, q·w/
   It gives half of `ε` to collisions, `ε_in = (ε/2)/(1 + ε/2)` to the cells, and splits `δ` the same way.
   It sets `w` to the smallest power of two that keeps the collision term at most `ε/2`, `d` to the smallest odd depth with `P_med(d, 1/4) ≤ δ/2`, and the cells to the inner `params_for(ε_in, δ/(2d))`.
 - Memory: `size_of::<Hydra>() + d·w·size_of::<HydraCounter>() + (d·w + 1)·(mem_in − size_of::<Inner>()) + 2a·size_of::<String>() + 2·label bytes`, where the label bytes include escapes, exact for Count-Min cells when no label needs escaping.
-  A UnivMon cell's `mem_in` takes its heap keys at the `(Q, m)` key's most bytes, `4 + (label bytes + key_value_bytes + 2a − 1) + 1 + m`, with `m` the cell's `flow.key_bytes` and a number (`key_bytes` 0) at its widest, 16; without `key_value_bytes` there is no bound.
+  A UnivMon cell's `mem_in` takes its heap keys at the `(Q, m)` key's most bytes, `4 + (label bytes + key_value_bytes + 2a − 1) + 1 + m + 4`, the last 4 the row suffix each row's cell keys its pairs under, with `m` the cell's `flow.key_bytes` and a number (`key_bytes` 0) at its widest, 16; without `key_value_bytes` there is no bound.
 - An update reads one cell per row for each subkey and updates it, `(2^a − 1)·d·(1 + U_in)`, and a Kll cell repeats its update once per unit of weight.
   A UnivMon cell's `U_in` follows `HydraParams::standard_update`: false, the default, prices the one-layer update, one layer per pair, `1 + layer`; true prices the standard update, `1 + λ(L)·layer`, UnivMon's own.
 - An update computes `(2^a − 1)` grid hashes, `d` each when the slices do not fit, plus the cells' own hashes, since each cell hashes the value again.

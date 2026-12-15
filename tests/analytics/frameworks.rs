@@ -589,7 +589,8 @@ fn hydra_univmon_memory_covers_pair_keys() {
             h.memory_bytes()
         );
     }
-    // The key is sized as `4 + (labels + values + 2a − 1) + 1 + value`:
+    // The key is sized as `4 + (labels + values + 2a − 1) + 1 + value + 4`
+    // (the row suffix), 42 bytes here:
     // 10 fewer value bytes take 10 bytes off every heap key of every cell
     // and of the prototype.
     let pyramid = |key_bytes: usize| {
@@ -608,7 +609,7 @@ fn hydra_univmon_memory_covers_pair_keys() {
     };
     assert_eq!(
         bound - Hydra::theoretical_memory_bytes(&p, &shorter).unwrap(),
-        (UM_GRID.0 * UM_GRID.1 + 1) * (pyramid(38) - pyramid(28))
+        (UM_GRID.0 * UM_GRID.1 + 1) * (pyramid(42) - pyramid(32))
     );
     let without = HydraData {
         key_value_bytes: None,

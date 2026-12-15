@@ -146,14 +146,15 @@ fn median_bound(
 
 /// The most bytes a UnivMon cell's `(Q, m)` key owns: the `u32` subkey
 /// length, the longest subkey (every label and value, a `:` each and a `;`
-/// between), the value's tag and the value, a number counted at its widest.
+/// between), the value's tag, the value, a number counted at its widest,
+/// and the `u32` row suffix each row's cell keys its pairs under.
 fn pair_key_bytes(params: &HydraParams, data: &HydraData) -> Option<usize> {
     let subkey = data.label_bytes? + data.key_value_bytes? + (2 * params.arity).saturating_sub(1);
     let value = match data.cell.flow.key_bytes? {
         0 => WIDEST_NUMBER_BYTES,
         bytes => bytes,
     };
-    Some(size_of::<u32>() + subkey + 1 + value)
+    Some(size_of::<u32>() + subkey + 1 + value + size_of::<u32>())
 }
 
 /// A UnivMon cell's frequency estimate of a `(Q, m)` pair, for `keys`
