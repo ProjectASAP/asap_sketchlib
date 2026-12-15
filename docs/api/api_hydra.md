@@ -119,8 +119,11 @@ Grids written before cells counted `(Q, m)` pairs carry bare-value keys
 (`cell_key_type` `"u64"`, `"string"`, …). They still decode, with the standard
 update, and their `query_key` G-sums stay correct; `query_top_k` and
 `query_key_from_heaps` find no keys of the subpopulation (empty, 0), and
-`query_frequency` reads about 0. Merging one with a newer grid of the same
-layout is allowed and mixes the two key schemes in its cells.
+`query_frequency` reads about 0. Merging one with a newer grid built with
+`with_standard_update()` is allowed and mixes the two key schemes in its
+cells; merging it with a newer grid of the default one-layer layout returns
+the layout-mismatch `Err` ("Hydra one-layer and standard UnivMon cells cannot
+merge").
 
 ## Merge
 
