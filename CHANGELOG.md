@@ -17,11 +17,15 @@ signals a backwards-compatible change.
   accuracy-improving heuristic), so two subpopulations sharing a cell keep
   their own counts. New `Hydra::query_top_k` returns a subpopulation's `k`
   most frequent values with estimated counts; `Hydra::query_frequency`
-  (`HydraQuery::Frequency`) now answers on UnivMon cells; and
-  `Hydra::with_one_layer_update` opts into the paper's one-layer update.
-  The `HydraUnivMon` capability row gains `ItemFrequency` (merge as if built
-  over the union) and `TopK` (approximate). New `UnivMon::estimate_frequency`.
-  UnivMon cells' heap keys are now `bytes`; the G-sums keep Theorem 2's bound.
+  (`HydraQuery::Frequency`) now answers on UnivMon cells;
+  `Hydra::query_key_from_heaps` reads a subpopulation's G-sums from its own
+  heap keys (no guarantee, can under-count). UnivMon cells take the paper's
+  one-layer update by default; `Hydra::with_standard_update` opts back into
+  the standard update. The `HydraUnivMon` capability row gains
+  `ItemFrequency` (merge as if built over the union) and `TopK`
+  (approximate). New `UnivMon::estimate_frequency` and
+  `UnivMon::estimate_g_sum_of_keys`. UnivMon cells' heap keys are now
+  `bytes`; the cell G-sums keep Theorem 2's bound.
 
 - **Zero-copy sketch views** (`views` module): `DdSketch`, `Kll<f64>` and
   `CountMinF64` write `to_view_bytes` (little-endian fixed fields, 8-byte

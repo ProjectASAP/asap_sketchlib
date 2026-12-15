@@ -34,12 +34,21 @@
 //!   are read from the whole cell, as before. Over `(Q, m)` keys the cell's
 //!   G-sum is `G_i` plus each colliding subpopulation's own G-sum, the
 //!   quantity Theorem 2's proof bounds, so
-//!   `G_i(1 − ε_US) ≤ Ĝ_i ≤ G_i(1 + ε_US) + ε·G_S` holds as stated.
+//!   `G_i(1 − ε_US) ≤ Ĝ_i ≤ G_i(1 + ε_US) + ε·G_S` holds as stated;
+//! - [`Hydra::query_key_from_heaps`] reads the same G-sums from the queried
+//!   subpopulation's heap keys alone, as the prototype does: colliding
+//!   subpopulations add nothing, but keys the heaps evicted are lost, so it
+//!   has no guarantee and can under-count.
 //!
-//! [`Hydra::with_one_layer_update`] turns on §5's one-layer update: each pair
-//! updates only the deepest layer it is sampled into
+//! UnivMon cells take §5's one-layer update by default: each pair updates
+//! only the deepest layer it is sampled into
 //! ([`UnivMon::update_weighted_terminal`](crate::UnivMon::update_weighted_terminal)),
-//! and queries rebuild the sampled layers. §5's single large hash per pair is
+//! and queries rebuild the sampled layers. While the heaps are incomplete
+//! that layout reads entropy high (one 64-key cell of a 300-value Zipf
+//! stream: 6.14 against an exact 5.71; exact with 256-key heaps), and
+//! UnivMon's distinct-count proof covers the standard update only.
+//! [`Hydra::with_standard_update`] opts into the standard update, which
+//! updates every layer the pair is sampled into. §5's single large hash per pair is
 //! the matrix hash itself, which cuts every row's column from one 64- or
 //! 128-bit hash. §5's heap-only merge is not offered: merging only the heaps
 //! leaves each cell's Count Sketch counters holding one input's data, so the
@@ -305,8 +314,9 @@ pub struct Hydra {
     /// Key columns. Private because changing it would invalidate every subkey
     /// already hashed into the grid.
     schema: KeySchema,
-    /// Whether UnivMon cells take §5's one-layer update. Fixed once cells
-    /// hold data, since a cell cannot mix the two layouts.
+    /// Whether UnivMon cells take §5's one-layer update, the default for
+    /// them; false for other counters. Fixed once cells hold data, since a
+    /// cell cannot mix the two layouts.
     one_layer_update: bool,
 }
 
@@ -327,30 +337,33 @@ impl Hydra {
     {
         let labels: Vec<String> = schema.into_iter().map(Into::into).collect();
         let schema = KeySchema::try_from(labels)?;
+        let one_layer_update = matches!(prototype, HydraCounter::UnivMon(_));
         let mut h = Hydra {
             rows,
             cols,
             cells: Vector2D::unfilled(rows, cols),
             prototype: prototype.clone(),
             schema,
-            one_layer_update: false,
+            one_layer_update,
         };
         h.cells.fill(prototype);
         Ok(h)
     }
 
-    /// Makes UnivMon cells take §5's one-layer update: each `(Q, m)` pair
-    /// updates only the deepest layer it is sampled into, one Count Sketch
-    /// and heap per cell instead of two on average. Call it on a new grid.
+    /// Makes UnivMon cells take the standard update instead of the default
+    /// one-layer update: each `(Q, m)` pair updates every layer it is
+    /// sampled into, two Count Sketches and heaps per cell on average
+    /// instead of one. UnivMon's distinct-count bound and unbiased entropy
+    /// under incomplete heaps hold for this layout. Call it on a new grid.
     /// `Err` for any other cell counter.
-    pub fn with_one_layer_update(mut self) -> Result<Self, String> {
+    pub fn with_standard_update(mut self) -> Result<Self, String> {
         if !matches!(self.prototype, HydraCounter::UnivMon(_)) {
             return Err(format!(
-                "Hydra one-layer update needs UnivMon cells, not {}",
+                "Hydra standard update needs UnivMon cells, not {}",
                 self.prototype
             ));
         }
-        self.one_layer_update = true;
+        self.one_layer_update = false;
         Ok(self)
     }
 
@@ -473,6 +486,61 @@ impl Hydra {
             .cells
             .fast_query_median_with_key(&hashed_val, query, |counter, q, _, _| {
                 counter.query(q).unwrap_or(0.0)
+            }))
+    }
+
+    /// A G-sum of a subpopulation read from its own heap keys, `key` as for
+    /// [`query_key`](Hydra::query_key): `L1Norm`, `L2Norm`, `Cardinality` or
+    /// `Entropy`, UnivMon cells only, median over rows.
+    ///
+    /// Each cell runs UnivMon's recurrence on the heap keys of that
+    /// subpopulation alone ([`UnivMon::estimate_g_sum_of_keys`](crate::UnivMon::estimate_g_sum_of_keys)),
+    /// so colliding subpopulations add nothing. **No guarantee:** the heaps
+    /// are shared by every subpopulation of the cell, and the keys they
+    /// evicted are missing, so the estimate can under-count. For a bound
+    /// use [`query_key`](Hydra::query_key), the whole-cell G-sum of Theorem 2.
+    pub fn query_key_from_heaps(
+        &self,
+        key: &[Option<&str>],
+        query: &HydraQuery,
+    ) -> Result<f64, String> {
+        if !matches!(self.prototype, HydraCounter::UnivMon(_)) {
+            return Err(format!(
+                "Hydra heap G-sums need UnivMon cells, not {}",
+                self.prototype
+            ));
+        }
+        if !matches!(
+            query,
+            HydraQuery::L1Norm | HydraQuery::L2Norm | HydraQuery::Cardinality | HydraQuery::Entropy
+        ) {
+            return Err(format!("Hydra heap G-sums do not answer {query}"));
+        }
+        let (subkey, hashed_val) = self.subkey_hash(key)?;
+        let mut prefix = Vec::new();
+        subkey_prefix_into(&subkey, &mut prefix);
+        let own = |key: &OwnedDataInput| matches!(key, OwnedDataInput::Bytes(b) if b.starts_with(&prefix));
+        Ok(self
+            .cells
+            .fast_query_median_with_key(&hashed_val, query, |counter, q, _, _| {
+                let HydraCounter::UnivMon(cell) = counter else {
+                    return 0.0;
+                };
+                let g_sum =
+                    |g: &dyn Fn(f64) -> f64, every| cell.estimate_g_sum_of_keys(g, every, own);
+                match q {
+                    HydraQuery::L1Norm => g_sum(&|f| f, false),
+                    HydraQuery::L2Norm => g_sum(&|f| f * f, false).max(0.0).sqrt(),
+                    HydraQuery::Cardinality => g_sum(&|_| 1.0, true),
+                    _ => {
+                        let l1 = g_sum(&|f| f, false);
+                        if l1 <= 0.0 {
+                            return 0.0;
+                        }
+                        let f_log_f = g_sum(&|f| if f > 0.0 { f * f.log2() } else { 0.0 }, false);
+                        l1.log2() - f_log_f / l1
+                    }
+                }
             }))
     }
 
@@ -1618,6 +1686,7 @@ mod univmon_cell_tests {
     use super::*;
     use crate::UnivMon;
     use crate::common::OwnedDataInput;
+    use crate::sketch_framework::univmon::UnivMonUpdateMode;
     use crate::test_utils::sample_zipf_u64;
     use std::collections::HashMap;
 
@@ -2006,7 +2075,7 @@ mod univmon_cell_tests {
                 .cells
                 .as_slice()
                 .iter()
-                .any(|cell| matches!(cell, HydraCounter::UnivMon(u) if u.is_terminal()))
+                .any(|cell| matches!(cell, HydraCounter::UnivMon(u) if u.update_mode() == UnivMonUpdateMode::Terminal))
         };
         assert!(terminal(&default));
         assert!(!terminal(&standard));
@@ -2181,8 +2250,11 @@ mod univmon_cell_tests {
         }
     }
 
-    /// The widest relative error the heap G-sums showed on this stream.
-    const HEAP_G_SUM_BAND: f64 = 1.0;
+    /// Just above the widest relative error the heap G-sums showed on this
+    /// stream, every one an under-count: standard update L1 −0.047, L2
+    /// −0.010, distinct −0.208, entropy −0.060; one-layer update L1 −0.372,
+    /// L2 −0.139, distinct −0.167, entropy −0.155.
+    const HEAP_G_SUM_BAND: f64 = 0.4;
 
     #[test]
     fn heap_g_sums_per_subpopulation_against_exact() {

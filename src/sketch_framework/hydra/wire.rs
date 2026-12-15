@@ -56,6 +56,7 @@ use crate::asapv1::kind::{
 use crate::asapv1::wire_key::exact_vec;
 use crate::common::hash::check_matrix_rows;
 use crate::input::HydraCounter;
+use crate::sketch_framework::univmon::UnivMonUpdateMode;
 use crate::sketch_framework::univmon::wire::{
     PyramidPayload, PyramidPayloadCarryingL2, UnivMonMetadata, univmon_metadata,
 };
@@ -1101,11 +1102,12 @@ impl Hydra {
                 &envelope_bytes,
             )?));
         }
-        // The one-layer layout is read back from the cells: a grid with any
-        // terminal-mode cell keeps updating one layer per pair.
-        let one_layer_update = counters
-            .iter()
-            .any(|cell| matches!(cell, HydraCounter::UnivMon(u) if u.is_terminal()));
+        // The layout is read back from the cells: a grid with any
+        // standard-mode cell keeps the standard update, any other (an empty
+        // grid included) the default one-layer update.
+        let one_layer_update = !counters.iter().any(
+            |cell| matches!(cell, HydraCounter::UnivMon(u) if u.update_mode() == UnivMonUpdateMode::Standard),
+        );
         let mut counters = counters.into_iter();
         let sketches = Vector2D::from_fn(rows, cols, |_, _| {
             counters.next().expect("one counter per grid cell")

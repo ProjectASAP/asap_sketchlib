@@ -1264,7 +1264,12 @@ fn hydra_univmon_head_subpopulation_metrics() {
         ["region", "service"],
         HydraCounter::UnivMon(UnivMon::new(32, 5, 256, 8)),
     )
-    .expect("two-column schema");
+    .expect("two-column schema")
+    // The bands below are the standard update's. The default one-layer
+    // update reads entropy off by up to +28% / -13% here, with 32-key heaps
+    // that the subpopulations overflow (`docs/api/api_hydra.md`).
+    .with_standard_update()
+    .expect("UnivMon cells");
     let mut truth: HashMap<Vec<Option<&str>>, FreqTruth> = HashMap::new();
 
     for (i, (region, service)) in keys.iter().enumerate() {

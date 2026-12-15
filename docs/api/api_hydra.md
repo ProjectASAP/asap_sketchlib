@@ -15,16 +15,25 @@ fans its row out into all `2^D - 1` non-empty subpopulations.
 
 ```rust
 fn with_schema<S, I>(rows: usize, cols: usize, schema: I, prototype: HydraCounter) -> Result<Self, String>
-fn with_one_layer_update(self) -> Result<Self, String>
+fn with_standard_update(self) -> Result<Self, String>
 ```
 
-`with_one_layer_update` makes UnivMon cells take the paper's one-layer update
-(§5): each `(Q, m)` pair updates only the deepest layer it is sampled into
+UnivMon cells take the paper's one-layer update (§5) by default: each
+`(Q, m)` pair updates only the deepest layer it is sampled into
 (`UnivMon::update_weighted_terminal`), one Count Sketch and heap per cell
-instead of two on average, and queries rebuild the sampled layers. `Err` for
-other counters. A decoded grid takes the layout of its cells. The terminal
-layout reads entropy high while the heaps are incomplete (see
-[UnivMon](./api_univmon.md)), so the standard update stays the default.
+instead of two on average, and queries rebuild the sampled layers.
+
+- While the heaps are incomplete this layout reads entropy off: one 64-key
+  cell of a 300-value Zipf(1.1) stream reads 6.14 against an exact 5.71, and
+  is exact with 256-key heaps. Size `heap_size` for the distinct values a
+  cell holds when entropy matters.
+- UnivMon's distinct-count proof ([UnivMon](./api_univmon.md#distinct-count-standard-mode))
+  covers the standard update only.
+
+`with_standard_update` opts into the standard update, which updates every
+layer a pair is sampled into. `Err` for other counters. A decoded grid takes
+the layout of its cells: standard if any cell is, one-layer otherwise (an
+empty grid included).
 
 ## Insert/Update
 
@@ -60,7 +69,18 @@ UnivMon cells (Hydra-sketch, §4.4):
   of its `r` cells, estimates each as `query_frequency` does, and returns the
   `k` largest (positive estimates only, ties broken on the encoded key),
   values decoded back to `OwnedDataInput`. Other counters return an error.
-- The G-sums (`L1Norm`, `L2Norm`, `Cardinality`, `Entropy`) are read from the
+- `query_key_from_heaps` answers `L1Norm`, `L2Norm`, `Cardinality` and
+  `Entropy` from the queried subpopulation's own heap keys, as the paper's
+  prototype does: each cell runs UnivMon's recurrence on those keys alone
+  (`UnivMon::estimate_g_sum_of_keys`), and the median over rows is returned.
+  Colliding subpopulations add nothing, but the heaps are shared by every
+  subpopulation of the cell and the keys they evicted are missing. **No
+  guarantee; it can under-count.** On the unit tests' fixed-seed stream
+  (20 subpopulations, `w = 64`, 64-key heaps) the worst relative errors were
+  all under-counts: standard update L1 −4.7%, L2 −1.0%, distinct −20.8%,
+  entropy −6.0%; one-layer update L1 −37.2%, L2 −13.9%, distinct −16.7%,
+  entropy −15.5%.
+- The G-sums of `query_key` (`L1Norm`, `L2Norm`, `Cardinality`, `Entropy`) are read from the
   whole cell. Over `(Q, m)` keys a cell's G-sum is the queried
   subpopulation's `G_i` plus each colliding subpopulation's own G-sum, the
   noise term of the paper's Theorem 2, so with probability `1 − δ`
@@ -95,6 +115,13 @@ only if every row does:
 
 Negative counts void the bound.
 
+Grids written before cells counted `(Q, m)` pairs carry bare-value keys
+(`cell_key_type` `"u64"`, `"string"`, …). They still decode, with the standard
+update, and their `query_key` G-sums stay correct; `query_top_k` and
+`query_key_from_heaps` find no keys of the subpopulation (empty, 0), and
+`query_frequency` reads about 0. Merging one with a newer grid of the same
+layout is allowed and mixes the two key schemes in its cells.
+
 ## Merge
 
 ```rust
@@ -102,7 +129,7 @@ fn merge(&mut self, other: &Hydra) -> Result<(), String>
 ```
 
 `Err` when KLL cells differ in `k` or `m`, and when one grid takes the
-one-layer update and the other does not.
+one-layer update and the other the standard one.
 
 UnivMon cells merge their counters and rebuild each heap from both inputs'
 candidates, so frequencies, L1 and L2 equal one grid built over the union.
