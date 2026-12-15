@@ -15,7 +15,9 @@ signals a backwards-compatible change.
 - **Hydra analytics for `(Q, m)`-keyed UnivMon cells**: error bounds and
   query op counts for `ItemFrequency` and `TopK`, and
   `theoretical_memory_bytes` sizing heap keys at the pair key from the new
-  `HydraData::key_value_bytes` (no bound without it).
+  `HydraData::key_value_bytes` (no bound without it). `HydraParams` gains
+  `standard_update`, and the update op count prices the layout used (the
+  one-layer update by default).
 - **Hydra Count-Min and Count Sketch cells count `(subpopulation, value)`
   pairs**, as UnivMon cells do, so `Hydra::query_frequency` no longer adds
   colliding subpopulations' counts of the value. Each pair is hashed once to

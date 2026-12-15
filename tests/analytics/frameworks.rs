@@ -381,19 +381,18 @@ fn hydra_update_ops_price_the_update_layout() {
 }
 
 /// Each layout's mean counted update cost is within its own formula, and
-/// the standard layout's exceeds the one-layer formula: pricing it as the
-/// default would undercount.
+/// the standard layout costs more than the one-layer one: the formulas are
+/// upper bounds (a heap update is priced at its worst), so the check is
+/// each against its own, and the layouts against each other.
 #[cfg(feature = "op-count")]
 #[test]
 fn hydra_update_ops_count_the_layout_used() {
     use asap_sketchlib::analytics::ops;
     let arity = 2;
     let data = HydraData::default();
-    let one_layer = Hydra::theoretical_update_ops(&univmon_hydra_params(arity, false), &data);
-    let standard = Hydra::theoretical_update_ops(&univmon_hydra_params(arity, true), &data);
-    for standard_layout in [false, true] {
-        let mut h = univmon_hydra(arity, standard_layout);
-        let mut rng = rng(115, standard_layout as u64);
+    let mean = |standard: bool| {
+        let mut h = univmon_hydra(arity, standard);
+        let mut rng = rng(115, standard as u64);
         let updates = 500;
         let mut total = 0;
         for _ in 0..updates {
@@ -403,16 +402,25 @@ fn hydra_update_ops_count_the_layout_used() {
             let ((), counted) = ops::count(|| h.update(&key, &value, None).unwrap());
             total += counted;
         }
-        let mean = total as f64 / updates as f64;
-        if standard_layout {
-            assert!(
-                mean > one_layer && mean <= standard,
-                "standard: {mean} vs {one_layer}, {standard}"
-            );
-        } else {
-            assert!(mean <= one_layer, "one-layer: {mean} vs {one_layer}");
-        }
-    }
+        total as f64 / updates as f64
+    };
+    let (one_layer, standard) = (mean(false), mean(true));
+    let priced =
+        |standard| Hydra::theoretical_update_ops(&univmon_hydra_params(arity, standard), &data);
+    assert!(
+        one_layer <= priced(false),
+        "one-layer: {one_layer} vs {}",
+        priced(false)
+    );
+    assert!(
+        standard <= priced(true),
+        "standard: {standard} vs {}",
+        priced(true)
+    );
+    assert!(
+        one_layer < standard,
+        "one-layer {one_layer} should cost less than standard {standard}"
+    );
 }
 
 /// The `δ` the UnivMon-cell bounds are asked at: three Hydra rows already

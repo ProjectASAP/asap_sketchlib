@@ -772,6 +772,7 @@ A query takes the median over rows, which fails with probability `P_med(d, q·w/
 - Memory: `size_of::<Hydra>() + d·w·size_of::<HydraCounter>() + (d·w + 1)·(mem_in − size_of::<Inner>()) + 2a·size_of::<String>() + 2·label bytes`, where the label bytes include escapes, exact for Count-Min cells when no label needs escaping.
   A UnivMon cell's `mem_in` takes its heap keys at the `(Q, m)` key's most bytes, `4 + (label bytes + key_value_bytes + 2a − 1) + 1 + m`, with `m` the cell's `flow.key_bytes` and a number (`key_bytes` 0) at its widest, 16; without `key_value_bytes` there is no bound.
 - An update reads one cell per row for each subkey and updates it, `(2^a − 1)·d·(1 + U_in)`, and a Kll cell repeats its update once per unit of weight.
+  A UnivMon cell's `U_in` follows `HydraParams::standard_update`: false, the default, prices the one-layer update, one layer per pair, `1 + layer`; true prices the standard update, `1 + λ(L)·layer`, UnivMon's own.
 - An update computes `(2^a − 1)` grid hashes, `d` each when the slices do not fit, plus the cells' own hashes, since each cell hashes the value again.
 - A query probes the prototype cell, reads one cell per row into a buffer and takes the median, `(d + 1)·Q_in + 2d + d·lg d`.
   A UnivMon ItemFrequency's `Q_in` is one Count Sketch estimate and the stratum lookup, `1 + est_CS(d_CS)`.
