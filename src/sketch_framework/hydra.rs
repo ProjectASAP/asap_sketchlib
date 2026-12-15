@@ -16,6 +16,15 @@
 //! not from `N`. Theorem 2's additive `eps * G_s` term should be read against
 //! that post-fan-out mass; the `2^D` factor lives inside its `O(1/eps)` columns.
 //!
+//! # `(Q, m)` keys
+//!
+//! UnivMon, Count-Min and Count Sketch cells count the pair `(Q_i, m_j)` of
+//! the subpopulation and the value, not `m_j` alone, so a subpopulation's
+//! item frequency reads only its own counts of `m`: colliding
+//! subpopulations add counter noise, never their own counts of `m`. KLL and
+//! HyperLogLog cells keep counting `m`, since they rank or count the values
+//! themselves.
+//!
 //! # Hydra-sketch: universal-sketch cells
 //!
 //! With [`HydraCounter::UnivMon`] cells this is the paper's Hydra-sketch
@@ -376,8 +385,9 @@ impl Hydra {
     ///
     /// `key` supplies one value per schema column, positionally. The row fans
     /// out into all `2^D - 1` non-empty subpopulations it belongs to, each
-    /// hashed with its column labels attached. UnivMon cells count the
-    /// `(subpopulation, value)` pair; other cells count `value`.
+    /// hashed with its column labels attached. UnivMon, Count-Min and Count
+    /// Sketch cells count the `(subpopulation, value)` pair; KLL and
+    /// HyperLogLog cells count `value`.
     pub fn update(
         &mut self,
         key: &[&str],
@@ -388,9 +398,17 @@ impl Hydra {
 
         // Reuse a single buffer to minimize allocations
         let mut buffer = String::with_capacity(self.schema.encoded_capacity(key));
-        let keyed_by_pair = matches!(self.prototype, HydraCounter::UnivMon(_));
+        let keyed_by_pair = self.counts_pairs();
         let mut cell_key = Vec::new();
         let one_layer = self.one_layer_update;
+        // Every Count-Min or Count Sketch cell has the prototype's geometry
+        // and hashes a key the same way, so the key is hashed once for the
+        // `r` cells it reaches rather than once per cell.
+        let cell_shape = match &self.prototype {
+            HydraCounter::CountMinSketch(cell) => Some((cell.rows(), cell.cols())),
+            HydraCounter::CountSketch(cell) => Some((cell.rows(), cell.cols())),
+            _ => None,
+        };
         let update = |cell: &mut HydraCounter, input: &DataInput| match cell {
             HydraCounter::UnivMon(u) if one_layer => {
                 u.update_weighted_terminal(input, i64::from(count.unwrap_or(1)))
@@ -417,8 +435,19 @@ impl Hydra {
             } else {
                 value
             };
-            self.cells
-                .fast_insert(|cell, input, _| update(cell, input), input, &hash);
+            match cell_shape {
+                Some((cell_rows, cell_cols)) => {
+                    let cell_hash = hash_for_matrix_seeded(0, cell_rows, cell_cols, input);
+                    self.cells.fast_insert(
+                        |cell, input, _| cell.update_with_hash(input, &cell_hash, count),
+                        input,
+                        &hash,
+                    );
+                }
+                None => self
+                    .cells
+                    .fast_insert(|cell, input, _| update(cell, input), input, &hash),
+            }
         }
         Ok(())
     }
@@ -475,7 +504,7 @@ impl Hydra {
         let mut cell_key = Vec::new();
         let pair_query;
         let query = match (&self.prototype, query) {
-            (HydraCounter::UnivMon(_), HydraQuery::Frequency(value)) => {
+            (_, HydraQuery::Frequency(value)) if self.counts_pairs() => {
                 cell_key_into(&subkey, value, &mut cell_key);
                 pair_query = HydraQuery::Frequency(DataInput::Bytes(&cell_key));
                 &pair_query
@@ -623,6 +652,18 @@ impl Hydra {
         Ok(self.cells.fast_query_min(&hashed_val, |counter, _, _| {
             counter.total_mass().unwrap_or(0.0)
         }))
+    }
+
+    /// Whether the cells count `(Q, m)` pairs: UnivMon, Count-Min and Count
+    /// Sketch cells do. KLL cells rank the value itself and HyperLogLog cells
+    /// count distinct values, so they count `m`.
+    fn counts_pairs(&self) -> bool {
+        matches!(
+            self.prototype,
+            HydraCounter::UnivMon(_)
+                | HydraCounter::CountMinSketch(_)
+                | HydraCounter::CountSketch(_)
+        )
     }
 
     /// The encoded subkey of a positional query key and its grid hash.

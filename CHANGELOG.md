@@ -12,6 +12,10 @@ signals a backwards-compatible change.
 
 ### Added
 
+- **Hydra Count-Min and Count Sketch cells count `(subpopulation, value)`
+  pairs**, as UnivMon cells do, so `Hydra::query_frequency` no longer adds
+  colliding subpopulations' counts of the value. Grids written before decode
+  but answer item frequency with about 0.
 - **Hydra-sketch on UnivMon cells** (VLDB 2022 Hydra, §4.4–§5): UnivMon
   cells now count `(subpopulation, value)` pairs (the paper's
   accuracy-improving heuristic), so two subpopulations sharing a cell keep

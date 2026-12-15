@@ -41,8 +41,11 @@ empty grid included).
 fn update(&mut self, key: &[&str], value: &DataInput, count: Option<i32>) -> Result<(), String>
 ```
 
-UnivMon cells count the pair `(Q, m)` of the subpopulation and the value, the
-paper's accuracy-improving heuristic (§5); other counters count `m`. The pair
+UnivMon, Count-Min and Count Sketch cells count the pair `(Q, m)` of the
+subpopulation and the value, the paper's accuracy-improving heuristic (§5), so
+a subpopulation's item frequency reads only its own counts of `m`: colliding
+subpopulations add counter noise, never their counts of `m`. KLL and
+HyperLogLog cells count `m`, since they rank or count the values themselves. The pair
 is one `bytes` key: the subkey's length (`u32`, little-endian), the subkey, a
 tag naming the value's `DataInput` variant and its little-endian bytes. The
 value's type is part of the key (`I64(5)` and `U64(5)` are different values);
@@ -116,11 +119,13 @@ only if every row does:
 Negative counts void the bound.
 
 Grids written before cells counted `(Q, m)` pairs carry bare-value keys
-(`cell_key_type` `"u64"`, `"string"`, …). They still decode, with the standard
-update, and their `query_key` G-sums stay correct; `query_top_k` and
-`query_key_from_heaps` find no keys of the subpopulation (empty, 0), and
-`query_frequency` reads about 0. Merging one with a newer grid of the same
-layout is allowed and mixes the two key schemes in its cells.
+(UnivMon `cell_key_type` `"u64"`, `"string"`, …; Count-Min and Count Sketch
+counters carry no keys, so nothing on the wire tells them apart). They still
+decode, UnivMon with the standard update, and their `query_key` G-sums and
+`query_group_total` stay correct; `query_top_k` and `query_key_from_heaps`
+find no keys of the subpopulation (empty, 0), and `query_frequency` reads
+about 0 on all three counters. Merging one with a newer grid (of the same
+layout, for UnivMon) is allowed and mixes the two key schemes in its cells.
 
 ## Merge
 

@@ -242,6 +242,9 @@ impl SketchAlgorithm {
                     (TopK, A),
                 ],
             ),
+            // Cells count `(Q, m)` pairs: item frequency is one counter of
+            // the pair, which a merge adds exactly; the total is the cell's
+            // row sum, whatever its keys.
             Self::HydraCountMinSketch => (Some(Disjoint), &[(ItemFrequency, U), (Total, U)]),
             Self::HydraCountSketch => (Some(Disjoint), &[(ItemFrequency, U)]),
             Self::HydraKLL => (Some(Disjoint), &[(Quantile, U), (Rank, U)]),
