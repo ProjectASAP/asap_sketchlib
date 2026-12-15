@@ -58,6 +58,7 @@ fn hydra_params(rows: usize, cols: usize, arity: usize, cell: MatrixParams) -> H
         cols,
         arity,
         cell: HydraCell::CountMin(cell),
+        standard_update: false,
     }
 }
 
@@ -213,6 +214,7 @@ fn hydra_hll_distinct_has_no_bound() {
         cols: 1 << 12,
         arity: 1,
         cell: HydraCell::Hll(HllParams::default()),
+        standard_update: false,
     };
     assert_eq!(
         Hydra::theoretical_error(StatisticKind::Distinct, &p, &data, Some(0.1)),
@@ -344,12 +346,72 @@ fn univmon_hydra(arity: usize, standard: bool) -> Hydra {
     }
 }
 
-fn univmon_hydra_params(arity: usize) -> HydraParams {
+/// `standard` prices `Hydra::with_standard_update`; false, the default,
+/// the one-layer update.
+fn univmon_hydra_params(arity: usize, standard: bool) -> HydraParams {
     HydraParams {
         rows: UM_GRID.0,
         cols: UM_GRID.1,
         arity,
         cell: HydraCell::UnivMon(UM_CELL),
+        standard_update: standard,
+    }
+}
+
+/// The update op count prices the layout the grid takes: the one-layer
+/// update touches one layer per pair, the standard update about two, and
+/// Count-Min cells have one layout.
+#[test]
+fn hydra_update_ops_price_the_update_layout() {
+    let data = HydraData::default();
+    let one_layer = Hydra::theoretical_update_ops(&univmon_hydra_params(2, false), &data);
+    let standard = Hydra::theoretical_update_ops(&univmon_hydra_params(2, true), &data);
+    assert!(one_layer < standard, "{one_layer} vs {standard}");
+    let cm = hydra_params(3, 64, 2, MatrixParams { rows: 2, cols: 32 });
+    assert_eq!(
+        Hydra::theoretical_update_ops(&cm, &data),
+        Hydra::theoretical_update_ops(
+            &HydraParams {
+                standard_update: true,
+                ..cm
+            },
+            &data
+        )
+    );
+}
+
+/// Each layout's mean counted update cost is within its own formula, and
+/// the standard layout's exceeds the one-layer formula: pricing it as the
+/// default would undercount.
+#[cfg(feature = "op-count")]
+#[test]
+fn hydra_update_ops_count_the_layout_used() {
+    use asap_sketchlib::analytics::ops;
+    let arity = 2;
+    let data = HydraData::default();
+    let one_layer = Hydra::theoretical_update_ops(&univmon_hydra_params(arity, false), &data);
+    let standard = Hydra::theoretical_update_ops(&univmon_hydra_params(arity, true), &data);
+    for standard_layout in [false, true] {
+        let mut h = univmon_hydra(arity, standard_layout);
+        let mut rng = rng(115, standard_layout as u64);
+        let updates = 500;
+        let mut total = 0;
+        for _ in 0..updates {
+            let values = flow_values(rng.random(), arity);
+            let key: Vec<&str> = values.iter().map(String::as_str).collect();
+            let value = DataInput::U64(rng.random_range(0..30));
+            let ((), counted) = ops::count(|| h.update(&key, &value, None).unwrap());
+            total += counted;
+        }
+        let mean = total as f64 / updates as f64;
+        if standard_layout {
+            assert!(
+                mean > one_layer && mean <= standard,
+                "standard: {mean} vs {one_layer}, {standard}"
+            );
+        } else {
+            assert!(mean <= one_layer, "one-layer: {mean} vs {one_layer}");
+        }
     }
 }
 
@@ -364,7 +426,7 @@ const UM_DELTA: Option<f64> = Some(0.3);
 #[test]
 fn hydra_univmon_item_frequency_is_within_epsilon_n_with_probability_one_minus_delta() {
     let arity = 1;
-    let p = univmon_hydra_params(arity);
+    let p = univmon_hydra_params(arity, false);
     let bound = Hydra::theoretical_error(
         StatisticKind::ItemFrequency,
         &p,
@@ -420,7 +482,7 @@ fn hydra_univmon_item_frequency_is_within_epsilon_n_with_probability_one_minus_d
 /// needs the distinct pairs a cell holds, and grows `δ` with them.
 #[test]
 fn hydra_univmon_top_k_bound_unions_item_frequency_over_the_keys() {
-    let p = univmon_hydra_params(1);
+    let p = univmon_hydra_params(1, false);
     let item = Hydra::theoretical_error(
         StatisticKind::ItemFrequency,
         &p,
@@ -488,7 +550,7 @@ fn hydra_univmon_top_k_bound_unions_item_frequency_over_the_keys() {
 #[test]
 fn hydra_univmon_memory_covers_pair_keys() {
     let arity = 1;
-    let p = univmon_hydra_params(arity);
+    let p = univmon_hydra_params(arity, false);
     // Values "xxxxxxxx-N" are 10 bytes; flow_values gives 16 hex digits.
     let data = HydraData {
         label_bytes: Some(label_bytes(arity)),
@@ -551,9 +613,9 @@ fn hydra_univmon_memory_covers_pair_keys() {
 #[test]
 fn hydra_univmon_ops_are_within_their_formulas() {
     let arity = 2;
-    let p = univmon_hydra_params(arity);
     let data = HydraData::default();
     for standard in [false, true] {
+        let p = univmon_hydra_params(arity, standard);
         let mut h = univmon_hydra(arity, standard);
         let mut rng = rng(114, standard as u64);
         for _ in 0..2000 {
