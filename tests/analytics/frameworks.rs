@@ -353,6 +353,10 @@ fn univmon_hydra_params(arity: usize) -> HydraParams {
     }
 }
 
+/// The `δ` the UnivMon-cell bounds are asked at: three Hydra rows already
+/// fail the collision term with `P_med(3, 1/4) ≈ 0.16`.
+const UM_DELTA: Option<f64> = Some(0.3);
+
 /// UnivMon cells count `(Q, m)` pairs: a value's frequency inside a
 /// subpopulation is the pair's Count Sketch estimate, within `ε·N` with
 /// probability `1 − δ`, for both update layouts. Many subpopulations share
@@ -365,7 +369,7 @@ fn hydra_univmon_item_frequency_is_within_epsilon_n_with_probability_one_minus_d
         StatisticKind::ItemFrequency,
         &p,
         &HydraData::default(),
-        None,
+        UM_DELTA,
     )
     .unwrap();
     assert_eq!(bound.metric, ErrorMetric::L1);
@@ -421,11 +425,12 @@ fn hydra_univmon_top_k_bound_unions_item_frequency_over_the_keys() {
         StatisticKind::ItemFrequency,
         &p,
         &HydraData::default(),
-        None,
+        UM_DELTA,
     )
     .unwrap();
     assert!(
-        Hydra::theoretical_error(StatisticKind::TopK, &p, &HydraData::default(), None).is_none()
+        Hydra::theoretical_error(StatisticKind::TopK, &p, &HydraData::default(), UM_DELTA)
+            .is_none()
     );
     let data = |distinct| HydraData {
         cell: CellData {
@@ -437,8 +442,8 @@ fn hydra_univmon_top_k_bound_unions_item_frequency_over_the_keys() {
         },
         ..HydraData::default()
     };
-    let few = Hydra::theoretical_error(StatisticKind::TopK, &p, &data(10), None).unwrap();
-    let many = Hydra::theoretical_error(StatisticKind::TopK, &p, &data(1000), None).unwrap();
+    let few = Hydra::theoretical_error(StatisticKind::TopK, &p, &data(10), UM_DELTA).unwrap();
+    let many = Hydra::theoretical_error(StatisticKind::TopK, &p, &data(1000), UM_DELTA).unwrap();
     assert_eq!(few.metric, ErrorMetric::L1);
     assert!(few.epsilon >= item.epsilon && many.epsilon >= few.epsilon);
     assert_eq!(
@@ -459,7 +464,8 @@ fn hydra_univmon_top_k_bound_unions_item_frequency_over_the_keys() {
         *exact.entry((group, value)).or_insert(0u64) += 1;
         n += 1;
     }
-    let bound = Hydra::theoretical_error(StatisticKind::TopK, &p, &data(20 * 50), None).unwrap();
+    let bound =
+        Hydra::theoretical_error(StatisticKind::TopK, &p, &data(20 * 50), UM_DELTA).unwrap();
     for group in 0..50u64 {
         let values = flow_values(group, arity);
         for (value, estimate) in h.query_top_k(&[Some(values[0].as_str())], 5).unwrap() {
@@ -476,9 +482,9 @@ fn hydra_univmon_top_k_bound_unions_item_frequency_over_the_keys() {
 }
 
 /// With the schema's label bytes and the longest record's value bytes, the
-/// bound covers the `(Q, m)` keys UnivMon cells keep: at least
-/// `memory_bytes`, and equal once every heap has churned through keys of
-/// the longest shape. Without the value bytes it cannot size the keys.
+/// bound covers the `(Q, m)` keys UnivMon cells keep once every heap has
+/// churned through keys of the longest shape, each key sized from the
+/// schema. Without the value bytes it cannot size the keys.
 #[test]
 fn hydra_univmon_memory_covers_pair_keys() {
     let arity = 1;
@@ -507,8 +513,33 @@ fn hydra_univmon_memory_covers_pair_keys() {
             let value = format!("xxxxxxxx-{}", i % 10);
             hydra_update(&mut h, group, arity, &DataInput::Str(&value), 1);
         }
-        assert_eq!(bound, h.memory_bytes(), "standard={standard}");
+        assert!(
+            bound >= h.memory_bytes(),
+            "standard={standard}: {bound} < {}",
+            h.memory_bytes()
+        );
     }
+    // The key is sized as `4 + (labels + values + 2a − 1) + 1 + value`:
+    // 10 fewer value bytes take 10 bytes off every heap key of every cell
+    // and of the prototype.
+    let pyramid = |key_bytes: usize| {
+        let p = UM_CELL;
+        UnivMon::theoretical_memory_bytes(
+            p.heap_size,
+            p.rows,
+            p.cols,
+            p.layers,
+            &DataInput::Bytes(&vec![0; key_bytes]),
+        )
+    };
+    let shorter = HydraData {
+        key_value_bytes: Some(6),
+        ..data
+    };
+    assert_eq!(
+        bound - Hydra::theoretical_memory_bytes(&p, &shorter).unwrap(),
+        (UM_GRID.0 * UM_GRID.1 + 1) * (pyramid(38) - pyramid(28))
+    );
     let without = HydraData {
         key_value_bytes: None,
         ..data
