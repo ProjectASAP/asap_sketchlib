@@ -382,21 +382,6 @@ fn ingest(hydra: &mut Hydra, stream: &[Record]) {
     }
 }
 
-/// `‖f‖₂` of a subpopulation's other `(subpopulation, endpoint)` pairs: the
-/// Count Sketch noise scale of one of its pairs. Cells count pairs, so a
-/// pair collides with its own subpopulation's other pairs in every row's
-/// cell (the cells share seeds); with `ε = 1` a 64-column row misses by more
-/// than this with probability at most `1/64`, a median of 3 rows about
-/// `3/64²`.
-fn other_pairs_l2(truth: &HashMap<LatticeKey, i64>, key: &[Option<&str>], endpoint: &str) -> f64 {
-    truth
-        .iter()
-        .filter(|((k, e), _)| k.as_slice() == key && *e != endpoint)
-        .map(|(_, &count)| (count as f64).powi(2))
-        .sum::<f64>()
-        .sqrt()
-}
-
 fn freq(hydra: &Hydra, key: &[Option<&str>], endpoint: &str) -> f64 {
     hydra
         .query_key(key, &HydraQuery::Frequency(DataInput::Str(endpoint)))
@@ -442,7 +427,7 @@ fn hydra_subpopulation_counts_are_exact_on_a_sparse_grid() {
 
 /// `Hydra::update`'s `count` reaches the per-cell counter, so a
 /// subpopulation's frequency is its weighted total, not its record count.
-fn assert_weighted_updates_reach_the_cell(counter: HydraCounter, slack: impl Fn(i64, f64) -> f64) {
+fn assert_weighted_updates_reach_the_cell(counter: HydraCounter, slack: impl Fn(i64) -> f64) {
     let stream = labelled_stream(12_000, 4_240);
     let mut hydra = Hydra::with_schema(5, 4096, SCHEMA, counter).expect("three-column schema");
     let mut truth: HashMap<LatticeKey, i64> = HashMap::new();
@@ -468,7 +453,7 @@ fn assert_weighted_updates_reach_the_cell(counter: HydraCounter, slack: impl Fn(
         }
         checked += 1;
         let est = freq(&hydra, key, endpoint);
-        if (est - *total as f64).abs() > slack(*total, other_pairs_l2(&truth, key, endpoint)) {
+        if (est - *total as f64).abs() > slack(*total) {
             failures.push(format!(
                 "{key:?} x {endpoint}: weighted total {total}, est {est}"
             ));
@@ -486,13 +471,13 @@ fn assert_weighted_updates_reach_the_cell(counter: HydraCounter, slack: impl Fn(
 
 #[test]
 fn hydra_cm_weighted_updates_reach_the_cell_counter() {
-    assert_weighted_updates_reach_the_cell(cell_cm(), |_, _| 0.0);
+    assert_weighted_updates_reach_the_cell(cell_cm(), |_| 0.0);
 }
 
 #[test]
 fn hydra_cs_weighted_updates_reach_the_cell_counter() {
-    // The kit's Count spec, plus the cell Count Sketch's own noise.
-    assert_weighted_updates_reach_the_cell(cell_cs(), |t, others| t as f64 * 0.06 + 25.0 + others);
+    // The kit's Count spec.
+    assert_weighted_updates_reach_the_cell(cell_cs(), |t| t as f64 * 0.06 + 25.0);
 }
 
 /// KLL treats `count` as multiplicity, so a weighted stream must answer the
@@ -1097,8 +1082,7 @@ fn hydra_cs_head_subpopulation_frequencies() {
         }
         checked += 1;
         let est = freq(&hydra, key, endpoint);
-        // The kit's Count spec, plus the cell Count Sketch's own noise.
-        let slack = *count as f64 * 0.06 + 25.0 + other_pairs_l2(&truth, key, endpoint);
+        let slack = *count as f64 * 0.06 + 25.0; // the kit's Count spec
         if (est - *count as f64).abs() > slack {
             failures.push(format!(
                 "{key:?} x {endpoint}: true {count}, est {est} (slack {slack:.1})"

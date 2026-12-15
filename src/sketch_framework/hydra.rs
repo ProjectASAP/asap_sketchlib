@@ -23,7 +23,9 @@
 //! item frequency reads only its own counts of `m`: colliding
 //! subpopulations add counter noise, never their own counts of `m`. KLL and
 //! HyperLogLog cells keep counting `m`, since they rank or count the values
-//! themselves.
+//! themselves. Count-Min and Count Sketch cells hash the pair under each
+//! Hydra row's own index ([`row_cell_hashes`]), so the median over rows also
+//! removes a collision between two pairs of one subpopulation.
 //!
 //! # Hydra-sketch: universal-sketch cells
 //!
@@ -279,6 +281,34 @@ fn subkey_prefix_into(subkey: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(subkey.as_bytes());
 }
 
+/// The hash each Hydra row's Count-Min or Count Sketch cell (of `shape`,
+/// `(cell rows, cell cols)`) gives the `(Q, m)` key `pair`: the hash of
+/// `pair` followed by the row index as a little-endian `u32`. The cells
+/// would otherwise hash a pair alike in every row, so two pairs of one
+/// subpopulation colliding in one row's cell would collide in all of them
+/// and the median over rows could not remove it. `row_key` is scratch.
+fn row_cell_hashes(
+    shape: (usize, usize),
+    pair: &[u8],
+    rows: usize,
+    row_key: &mut Vec<u8>,
+    out: &mut Vec<MatrixHash>,
+) {
+    out.clear();
+    row_key.clear();
+    row_key.extend_from_slice(pair);
+    for row in 0..rows {
+        row_key.truncate(pair.len());
+        row_key.extend_from_slice(&(row as u32).to_le_bytes());
+        out.push(hash_for_matrix_seeded(
+            0,
+            shape.0,
+            shape.1,
+            &DataInput::Bytes(row_key),
+        ));
+    }
+}
+
 /// The value [`cell_key_into`] wrote after a subkey prefix: `tagged` is the
 /// tag and bytes. `None` for bytes it cannot have written.
 fn cell_key_value(tagged: &[u8]) -> Option<OwnedDataInput> {
@@ -401,14 +431,9 @@ impl Hydra {
         let keyed_by_pair = self.counts_pairs();
         let mut cell_key = Vec::new();
         let one_layer = self.one_layer_update;
-        // Every Count-Min or Count Sketch cell has the prototype's geometry
-        // and hashes a key the same way, so the key is hashed once for the
-        // `r` cells it reaches rather than once per cell.
-        let cell_shape = match &self.prototype {
-            HydraCounter::CountMinSketch(cell) => Some((cell.rows(), cell.cols())),
-            HydraCounter::CountSketch(cell) => Some((cell.rows(), cell.cols())),
-            _ => None,
-        };
+        let cell_shape = self.matrix_cell_shape();
+        let mut row_hashes = Vec::with_capacity(self.rows);
+        let mut row_key = Vec::new();
         let update = |cell: &mut HydraCounter, input: &DataInput| match cell {
             HydraCounter::UnivMon(u) if one_layer => {
                 u.update_weighted_terminal(input, i64::from(count.unwrap_or(1)))
@@ -436,10 +461,10 @@ impl Hydra {
                 value
             };
             match cell_shape {
-                Some((cell_rows, cell_cols)) => {
-                    let cell_hash = hash_for_matrix_seeded(0, cell_rows, cell_cols, input);
+                Some(shape) => {
+                    row_cell_hashes(shape, &cell_key, self.rows, &mut row_key, &mut row_hashes);
                     self.cells.fast_insert(
-                        |cell, input, _| cell.update_with_hash(input, &cell_hash, count),
+                        |cell, input, row| cell.update_with_hash(input, &row_hashes[row], count),
                         input,
                         &hash,
                     );
@@ -502,6 +527,28 @@ impl Hydra {
         self.prototype.query(query)?;
 
         let mut cell_key = Vec::new();
+        if let (Some(shape), HydraQuery::Frequency(value)) = (self.matrix_cell_shape(), query) {
+            cell_key_into(&subkey, value, &mut cell_key);
+            let mut row_hashes = Vec::with_capacity(self.rows);
+            row_cell_hashes(
+                shape,
+                &cell_key,
+                self.rows,
+                &mut Vec::new(),
+                &mut row_hashes,
+            );
+            return Ok(self.cells.fast_query_median_with_key(
+                &hashed_val,
+                &row_hashes,
+                |counter, row_hashes, row, _| match counter {
+                    HydraCounter::CountMinSketch(cell) => {
+                        f64::from(cell.estimate_with_hash(&row_hashes[row]))
+                    }
+                    HydraCounter::CountSketch(cell) => cell.estimate_with_hash(&row_hashes[row]),
+                    _ => 0.0,
+                },
+            ));
+        }
         let pair_query;
         let query = match (&self.prototype, query) {
             (_, HydraQuery::Frequency(value)) if self.counts_pairs() => {
@@ -664,6 +711,16 @@ impl Hydra {
                 | HydraCounter::CountMinSketch(_)
                 | HydraCounter::CountSketch(_)
         )
+    }
+
+    /// `(cell rows, cell cols)` of Count-Min and Count Sketch cells, which
+    /// [`row_cell_hashes`] hashes for: every cell has the prototype's shape.
+    fn matrix_cell_shape(&self) -> Option<(usize, usize)> {
+        match &self.prototype {
+            HydraCounter::CountMinSketch(cell) => Some((cell.rows(), cell.cols())),
+            HydraCounter::CountSketch(cell) => Some((cell.rows(), cell.cols())),
+            _ => None,
+        }
     }
 
     /// The encoded subkey of a positional query key and its grid hash.
@@ -2439,7 +2496,8 @@ mod pair_key_tests {
     }
 
     /// A subpopulation whose cells hold no other subpopulation answers item
-    /// frequencies exactly as a standalone counter fed its own `(Q, m)` pairs.
+    /// frequencies exactly as the median of standalone counters, one per
+    /// row, each fed its own `(Q, m)` pairs keyed for that row.
     #[test]
     fn count_matrix_cells_count_each_subpopulation_s_own_pairs() {
         let records = stream();
@@ -2464,19 +2522,31 @@ mod pair_key_tests {
                     continue;
                 }
                 alone += 1;
-                let mut reference = cell.clone();
+                // Row `i`'s cell counts the pair followed by `i` as a `u32`.
+                let row_key = |pair: &[u8], row: u32| [pair, &row.to_le_bytes()].concat();
+                let mut references = vec![cell.clone(); hydra.rows];
                 let mut pair = Vec::new();
                 for record in records.iter().filter(|r| contains(q, r)) {
                     cell_key_into(&subkey, &DataInput::U64(record.2), &mut pair);
-                    reference.update(&DataInput::Bytes(&pair), None);
+                    for (row, reference) in references.iter_mut().enumerate() {
+                        reference.update(&DataInput::Bytes(&row_key(&pair, row as u32)), None);
+                    }
                 }
                 for m in [5000 + q.0, 0, 1, 7] {
                     cell_key_into(&subkey, &DataInput::U64(m), &mut pair);
-                    let own = reference
-                        .query(&HydraQuery::Frequency(DataInput::Bytes(&pair)))
-                        .unwrap();
+                    let mut own: Vec<f64> = references
+                        .iter()
+                        .enumerate()
+                        .map(|(row, reference)| {
+                            let key = row_key(&pair, row as u32);
+                            reference
+                                .query(&HydraQuery::Frequency(DataInput::Bytes(&key)))
+                                .unwrap()
+                        })
+                        .collect();
+                    own.sort_by(f64::total_cmp);
                     let grid = hydra.query_frequency(&query, &DataInput::U64(m)).unwrap();
-                    assert_eq!(grid, own, "{name} {q:?} item {m}");
+                    assert_eq!(grid, own[own.len() / 2], "{name} {q:?} item {m} (3 rows)");
                 }
             }
             assert!(

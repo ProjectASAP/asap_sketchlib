@@ -45,7 +45,12 @@ UnivMon, Count-Min and Count Sketch cells count the pair `(Q, m)` of the
 subpopulation and the value, the paper's accuracy-improving heuristic (§5), so
 a subpopulation's item frequency reads only its own counts of `m`: colliding
 subpopulations add counter noise, never their counts of `m`. KLL and
-HyperLogLog cells count `m`, since they rank or count the values themselves. The pair
+HyperLogLog cells count `m`, since they rank or count the values themselves.
+Each Hydra row's Count-Min or Count Sketch cell counts the pair key followed
+by the row index (`u32`, little-endian), so the `r` rows hash a pair
+independently: two pairs of one subpopulation that share a column in one
+row's cell share one in another row only by chance, and the median over rows
+removes such a collision as it removes a colliding subpopulation. The pair
 is one `bytes` key: the subkey's length (`u32`, little-endian), the subkey, a
 tag naming the value's `DataInput` variant and its little-endian bytes. The
 value's type is part of the key (`I64(5)` and `U64(5)` are different values);

@@ -12,8 +12,8 @@
 //! are a grouping of the generated stream, not a reading of the grid.
 //!
 //! Every record carries the same payload value. A cell counts one
-//! `(subpopulation, payload)` pair per subpopulation it holds, keyed as
-//! `docs/api/api_hydra.md` documents, so the cell's total (its Count-Min row
+//! `(subpopulation, payload)` pair per subpopulation it holds, keyed for its
+//! row as `docs/api/api_hydra.md` documents, so the cell's total (its Count-Min row
 //! sum) is the exact mass it received, and its estimate of one pair is at
 //! least that pair's mass and at most the total. That turns the write laws
 //! into equalities.
@@ -134,14 +134,15 @@ fn cell(hydra: &Hydra, row: usize, col: usize) -> i64 {
         .expect("Count-Min has a total") as i64
 }
 
-/// The key a cell counts for the payload of the subpopulation `subkey`:
-/// the subkey's length as a little-endian `u32`, the subkey, the `Str` tag
-/// `14` and the payload's bytes.
-fn pair_key(subkey: &str) -> Vec<u8> {
+/// The key row `row`'s cell counts for the payload of the subpopulation
+/// `subkey`: the subkey's length as a little-endian `u32`, the subkey, the
+/// `Str` tag `14`, the payload's bytes and the row as a little-endian `u32`.
+fn pair_key(subkey: &str, row: usize) -> Vec<u8> {
     let mut key = (subkey.len() as u32).to_le_bytes().to_vec();
     key.extend_from_slice(subkey.as_bytes());
     key.push(14);
     key.extend_from_slice(PAYLOAD.as_bytes());
+    key.extend_from_slice(&(row as u32).to_le_bytes());
     key
 }
 
@@ -151,7 +152,9 @@ fn cell_pair(hydra: &Hydra, row: usize, col: usize, subkey: &str) -> i64 {
         .cells
         .get(row, col)
         .expect("a cell inside the declared grid")
-        .query(&HydraQuery::Frequency(DataInput::Bytes(&pair_key(subkey))))
+        .query(&HydraQuery::Frequency(DataInput::Bytes(&pair_key(
+            subkey, row,
+        ))))
         .expect("Count-Min answers a frequency query") as i64
 }
 
