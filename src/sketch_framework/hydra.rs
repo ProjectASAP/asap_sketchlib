@@ -1382,3 +1382,425 @@ mod tests {
         assert!(cardinality.is_err());
     }
 }
+
+/// Universal-sketch cells (the Hydra-sketch of the paper): `(Q, m)` keying,
+/// per-subpopulation item frequency and top-k, G-sums, merge and the one-layer
+/// update. Deterministic: fixed seeds, no wall-clock assertions.
+#[cfg(test)]
+mod univmon_cell_tests {
+    use super::*;
+    use crate::UnivMon;
+    use crate::common::OwnedDataInput;
+    use crate::test_utils::sample_zipf_u64;
+    use std::collections::HashMap;
+
+    /// Theorem 2, `G_i(1 − ε_US) ≤ Ĝ_i ≤ G_i(1 + ε_US) + ε·G_S`, at these
+    /// constants. `G_S` is the G-sum over every subpopulation of the stream,
+    /// the mass the cells see after the fan-out.
+    const EPS_US: f64 = 0.1;
+    const EPS: f64 = 0.01;
+    /// UnivMon's distinct count with 64-key heaps has a standard error near
+    /// `sqrt(1.35 / 64) ≈ 0.15` (`docs/api/api_univmon.md`), so its `ε_US`
+    /// is wider.
+    const EPS_US_DISTINCT: f64 = 0.3;
+
+    const SCHEMA: [&str; 2] = ["a", "b"];
+    const A_VALUES: u64 = 4;
+    const B_VALUES: u64 = 4;
+
+    fn univmon_hydra(cols: usize, one_layer: bool) -> Hydra {
+        let cell = HydraCounter::UnivMon(UnivMon::new(64, 3, 512, 8));
+        let hydra = Hydra::with_schema(3, cols, SCHEMA, cell).expect("valid schema");
+        if one_layer {
+            hydra.with_one_layer_update().expect("UnivMon cells")
+        } else {
+            hydra
+        }
+    }
+
+    /// One record: `(a, b, m)`.
+    type Record = (u64, u64, u64);
+
+    /// Zipf(1.1) background over 300 values, plus planted heavy items: item
+    /// `5000 + a` gets 400 extra records in `{a}` (spread over `b`), and item
+    /// `6000 + 4a + b` gets 150 extra records in `{a, b}`.
+    fn stream() -> Vec<Record> {
+        let background = sample_zipf_u64(300, 1.1, 12_000, 0x5eed);
+        let mut records: Vec<Record> = background
+            .iter()
+            .enumerate()
+            .map(|(i, &m)| {
+                let i = i as u64;
+                (i % A_VALUES, (i / A_VALUES) % B_VALUES, m)
+            })
+            .collect();
+        for a in 0..A_VALUES {
+            for i in 0..400 {
+                records.push((a, i % B_VALUES, 5000 + a));
+            }
+            for b in 0..B_VALUES {
+                for _ in 0..150 {
+                    records.push((a, b, 6000 + 4 * a + b));
+                }
+            }
+        }
+        records
+    }
+
+    fn feed(hydra: &mut Hydra, records: &[Record]) {
+        for &(a, b, m) in records {
+            let (a, b) = (a.to_string(), b.to_string());
+            hydra
+                .update(&[&a, &b], &DataInput::U64(m), None)
+                .expect("schema arity");
+        }
+    }
+
+    /// A subpopulation: `a` always constrained, `b` optionally.
+    type Subpopulation = (u64, Option<u64>);
+
+    fn subpopulations() -> Vec<Subpopulation> {
+        let mut all = Vec::new();
+        for a in 0..A_VALUES {
+            all.push((a, None));
+            for b in 0..B_VALUES {
+                all.push((a, Some(b)));
+            }
+        }
+        all
+    }
+
+    fn contains(q: Subpopulation, record: &Record) -> bool {
+        record.0 == q.0 && q.1.is_none_or(|b| record.1 == b)
+    }
+
+    /// Exact item frequencies of one subpopulation.
+    fn exact_frequencies(records: &[Record], q: Subpopulation) -> HashMap<u64, u64> {
+        let mut freq = HashMap::new();
+        for record in records.iter().filter(|r| contains(q, r)) {
+            *freq.entry(record.2).or_insert(0) += 1;
+        }
+        freq
+    }
+
+    /// Every subpopulation one record fans out into, `{a}`, `{b}` and
+    /// `{a, b}`, each with its exact item frequencies: the stream `S` of
+    /// Theorem 2.
+    fn every_subpopulation_frequencies(records: &[Record]) -> Vec<HashMap<u64, u64>> {
+        let mut groups: HashMap<(Option<u64>, Option<u64>), HashMap<u64, u64>> = HashMap::new();
+        for &(a, b, m) in records {
+            for q in [(Some(a), None), (None, Some(b)), (Some(a), Some(b))] {
+                *groups.entry(q).or_default().entry(m).or_insert(0) += 1;
+            }
+        }
+        groups.into_values().collect()
+    }
+
+    fn g_sum(freq: &HashMap<u64, u64>, g: impl Fn(f64) -> f64) -> f64 {
+        freq.values().map(|&f| g(f as f64)).sum()
+    }
+
+    fn key_of(q: Subpopulation) -> (String, Option<String>) {
+        (q.0.to_string(), q.1.map(|b| b.to_string()))
+    }
+
+    fn query_of(key: &(String, Option<String>)) -> [Option<&str>; 2] {
+        [Some(key.0.as_str()), key.1.as_deref()]
+    }
+
+    fn assert_theorem_2(estimate: f64, exact: f64, stream: f64, eps_us: f64, what: &str) {
+        let low = exact * (1.0 - eps_us);
+        let high = exact * (1.0 + eps_us) + EPS * stream;
+        assert!(
+            (low..=high).contains(&estimate),
+            "{what}: estimate {estimate} outside [{low}, {high}] (exact {exact})"
+        );
+    }
+
+    fn top_k(hydra: &Hydra, q: Subpopulation, k: usize) -> Vec<(OwnedDataInput, f64)> {
+        let key = key_of(q);
+        hydra
+            .query_top_k(&query_of(&key), k)
+            .expect("UnivMon cells answer top-k")
+    }
+
+    /// Per-subpopulation top-k on a Zipf stream with planted heavy items:
+    /// the planted items are found, the true top 5 is recalled, and every
+    /// returned count meets Theorem 2 with `g(f) = f` on that item.
+    fn check_top_k(one_layer: bool) {
+        let records = stream();
+        let mut hydra = univmon_hydra(64, one_layer);
+        feed(&mut hydra, &records);
+        let stream_mass = 3.0 * records.len() as f64;
+
+        for q in subpopulations() {
+            let exact = exact_frequencies(&records, q);
+            let mut truth: Vec<(u64, u64)> = exact.iter().map(|(&m, &f)| (m, f)).collect();
+            truth.sort_unstable_by(|l, r| r.1.cmp(&l.1).then(l.0.cmp(&r.0)));
+
+            let found = top_k(&hydra, q, 5);
+            assert_eq!(found.len(), 5, "{q:?}: asked for 5 items");
+            let items: Vec<u64> = found
+                .iter()
+                .map(|(key, _)| match key {
+                    OwnedDataInput::U64(m) => *m,
+                    other => panic!("{q:?}: value came back as {other:?}"),
+                })
+                .collect();
+
+            let planted = match q.1 {
+                None => 5000 + q.0,
+                Some(b) => 6000 + 4 * q.0 + b,
+            };
+            assert!(
+                items.contains(&planted),
+                "{q:?}: planted {planted} missing from {items:?}"
+            );
+            let recalled = truth[..5].iter().filter(|(m, _)| items.contains(m)).count();
+            assert!(
+                recalled >= 4,
+                "{q:?}: recalled {recalled}/5 of {truth:?}, got {items:?}"
+            );
+
+            for (m, (_, estimate)) in items.iter().zip(&found) {
+                let f = *exact.get(m).unwrap_or(&0) as f64;
+                assert_theorem_2(
+                    *estimate,
+                    f,
+                    stream_mass,
+                    EPS_US,
+                    &format!("{q:?} item {m}"),
+                );
+            }
+            assert!(
+                found.windows(2).all(|w| w[0].1 >= w[1].1),
+                "{q:?}: top-k not sorted by count: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_k_per_subpopulation_finds_planted_heavy_items() {
+        check_top_k(false);
+    }
+
+    #[test]
+    fn top_k_per_subpopulation_with_one_layer_update() {
+        check_top_k(true);
+    }
+
+    /// With one column every subpopulation shares every cell. Keyed by
+    /// `(Q, m)` the cells still tell `{g = x}` from `{g = y}`; keyed by `m`
+    /// alone both would read the same cell contents and answer identically.
+    #[test]
+    fn colliding_subpopulations_keep_their_own_heavy_hitters() {
+        for one_layer in [false, true] {
+            let cell = HydraCounter::UnivMon(UnivMon::new(16, 3, 512, 4));
+            let mut hydra = Hydra::with_schema(3, 1, ["g"], cell).expect("valid schema");
+            if one_layer {
+                hydra = hydra.with_one_layer_update().expect("UnivMon cells");
+            }
+            let mut add = |g: &str, m: u64, times: usize| {
+                for _ in 0..times {
+                    hydra.update(&[g], &DataInput::U64(m), None).unwrap();
+                }
+            };
+            add("x", 1, 100);
+            add("y", 2, 100);
+            add("x", 3, 5);
+            add("y", 3, 7);
+
+            let x = hydra.query_top_k(&[Some("x")], 1).unwrap();
+            let y = hydra.query_top_k(&[Some("y")], 1).unwrap();
+            assert_eq!(
+                x,
+                vec![(OwnedDataInput::U64(1), 100.0)],
+                "one_layer={one_layer}"
+            );
+            assert_eq!(
+                y,
+                vec![(OwnedDataInput::U64(2), 100.0)],
+                "one_layer={one_layer}"
+            );
+
+            let freq = |g: &str, m: u64| {
+                hydra
+                    .query_frequency(&[Some(g)], &DataInput::U64(m))
+                    .unwrap()
+            };
+            assert_eq!(freq("x", 2), 0.0, "item 2 never occurs in x");
+            assert_eq!(freq("y", 1), 0.0, "item 1 never occurs in y");
+            assert_eq!(freq("x", 3), 5.0);
+            assert_eq!(freq("y", 3), 7.0);
+            // A subpopulation nobody wrote still maps onto the shared cell.
+            assert!(hydra.query_top_k(&[Some("z")], 3).unwrap().is_empty());
+        }
+    }
+
+    /// L1, L2, distinct count and entropy per subpopulation still meet
+    /// Theorem 2 once the cells are keyed by `(Q, m)`: the cell's G-sum is
+    /// `G_i` plus the colliding subpopulations' own G-sums, which is exactly
+    /// the noise term `N_j` of the proof.
+    fn check_g_sums(one_layer: bool) {
+        let records = stream();
+        let mut hydra = univmon_hydra(256, one_layer);
+        feed(&mut hydra, &records);
+        let everything = every_subpopulation_frequencies(&records);
+        let stream_g = |g: &dyn Fn(f64) -> f64| everything.iter().map(|f| g_sum(f, g)).sum::<f64>();
+        let (l1_s, f2_s, f0_s) = (stream_g(&|f| f), stream_g(&|f| f * f), stream_g(&|_| 1.0));
+
+        for q in subpopulations() {
+            let exact = exact_frequencies(&records, q);
+            let key = key_of(q);
+            let query = |what: HydraQuery| hydra.query_key(&query_of(&key), &what).unwrap();
+            let what = |stat: &str| format!("{stat} of {q:?}, one_layer={one_layer}");
+
+            let l1 = g_sum(&exact, |f| f);
+            assert_theorem_2(query(HydraQuery::L1Norm), l1, l1_s, 0.0, &what("L1"));
+            let l2 = query(HydraQuery::L2Norm);
+            assert_theorem_2(l2 * l2, g_sum(&exact, |f| f * f), f2_s, EPS_US, &what("F2"));
+            let f0 = g_sum(&exact, |_| 1.0);
+            let distinct = query(HydraQuery::Cardinality);
+            assert_theorem_2(distinct, f0, f0_s, EPS_US_DISTINCT, &what("distinct"));
+
+            // Entropy is not a G-sum, so Theorem 2 does not state it; with
+            // `w = 256` columns over 40 subpopulations the median row is
+            // collision free, and the estimate is the subpopulation's own.
+            let entropy = l1.log2() - g_sum(&exact, |f| f * f.log2()) / l1;
+            let estimate = query(HydraQuery::Entropy);
+            assert!(
+                (estimate - entropy).abs() <= EPS_US * entropy,
+                "{}: {estimate} vs {entropy}",
+                what("entropy")
+            );
+        }
+    }
+
+    #[test]
+    fn g_sums_per_subpopulation_meet_theorem_2() {
+        check_g_sums(false);
+    }
+
+    #[test]
+    fn g_sums_per_subpopulation_meet_theorem_2_with_one_layer_update() {
+        check_g_sums(true);
+    }
+
+    /// Two Hydras over the halves of a stream, merged, answer like one built
+    /// over the whole: counters add exactly, so item frequencies, L1 and L2
+    /// are equal, and the rebuilt heaps return the same top-k.
+    fn check_merge(one_layer: bool) {
+        let records = stream();
+        let half = |parity: usize| -> Vec<Record> {
+            records.iter().skip(parity).step_by(2).copied().collect()
+        };
+        let (left, right) = (half(0), half(1));
+
+        let mut merged = univmon_hydra(64, one_layer);
+        feed(&mut merged, &left);
+        let mut other = univmon_hydra(64, one_layer);
+        feed(&mut other, &right);
+        merged.merge(&other).expect("same shape");
+        let mut whole = univmon_hydra(64, one_layer);
+        feed(&mut whole, &records);
+
+        for q in subpopulations() {
+            let key = key_of(q);
+            let query = query_of(&key);
+            let both = |what: &HydraQuery| {
+                (
+                    merged.query_key(&query, what).unwrap(),
+                    whole.query_key(&query, what).unwrap(),
+                )
+            };
+            let (l1_merged, l1_whole) = both(&HydraQuery::L1Norm);
+            assert_eq!(l1_merged, l1_whole, "{q:?} L1");
+            let (l2_merged, l2_whole) = both(&HydraQuery::L2Norm);
+            assert!((l2_merged - l2_whole).abs() <= 1e-9 * l2_whole, "{q:?} L2");
+            let (d_merged, d_whole) = both(&HydraQuery::Cardinality);
+            assert!(
+                (d_merged - d_whole).abs() <= EPS_US_DISTINCT * d_whole,
+                "{q:?} distinct {d_merged} vs {d_whole}"
+            );
+            assert_eq!(
+                top_k(&merged, q, 5),
+                top_k(&whole, q, 5),
+                "{q:?} top-k, one_layer={one_layer}"
+            );
+            for m in [5000 + q.0, 7, 0] {
+                let (f_merged, f_whole) = both(&HydraQuery::Frequency(DataInput::U64(m)));
+                assert_eq!(f_merged, f_whole, "{q:?} frequency of {m}");
+            }
+        }
+    }
+
+    #[test]
+    fn merge_answers_as_one_hydra_over_the_union() {
+        check_merge(false);
+    }
+
+    #[test]
+    fn merge_answers_as_one_hydra_over_the_union_with_one_layer_update() {
+        check_merge(true);
+    }
+
+    #[test]
+    fn merge_refuses_mixed_update_layouts() {
+        let mut standard = univmon_hydra(8, false);
+        let one_layer = univmon_hydra(8, true);
+        assert!(standard.merge(&one_layer).is_err());
+    }
+
+    #[test]
+    fn one_layer_update_needs_univmon_cells() {
+        let cell = HydraCounter::CountMinSketch(Default::default());
+        let hydra = Hydra::with_schema(3, 8, ["g"], cell).unwrap();
+        assert!(hydra.with_one_layer_update().is_err());
+    }
+
+    #[test]
+    fn top_k_needs_univmon_cells() {
+        let cell = HydraCounter::CountMinSketch(Default::default());
+        let hydra = Hydra::with_schema(3, 8, ["g"], cell).unwrap();
+        assert!(hydra.query_top_k(&[Some("x")], 3).is_err());
+    }
+
+    /// The `(Q, m)` key carries the metric value's type, so a top-k answer
+    /// returns values as they went in.
+    #[test]
+    fn top_k_returns_values_of_any_input_type() {
+        let cell = HydraCounter::UnivMon(UnivMon::new(16, 3, 256, 4));
+        let mut hydra = Hydra::with_schema(2, 4, ["g"], cell).unwrap();
+        let values = [
+            DataInput::Str("GET /index"),
+            DataInput::I64(-3),
+            DataInput::F64(2.5),
+            DataInput::Bytes(&[0, 1, 2]),
+        ];
+        for (times, value) in values.iter().enumerate() {
+            for _ in 0..=times {
+                hydra.update(&["x"], value, None).unwrap();
+            }
+        }
+        let found = hydra.query_top_k(&[Some("x")], 10).unwrap();
+        let expected: Vec<(OwnedDataInput, f64)> = values
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(times, value)| (value.to_owned_input(), (times + 1) as f64))
+            .collect();
+        assert_eq!(found, expected);
+    }
+
+    /// The one-layer layout survives the wire: a decoded Hydra keeps updating
+    /// one layer per record and still merges with its source.
+    #[test]
+    fn one_layer_update_round_trips_the_wire() {
+        let records = stream();
+        let mut hydra = univmon_hydra(16, true);
+        feed(&mut hydra, &records[..500]);
+        let mut decoded = Hydra::from_asapv1(&hydra.to_asapv1().unwrap()).unwrap();
+        feed(&mut decoded, &records[500..1000]);
+        decoded.merge(&hydra).expect("same layout");
+    }
+}
