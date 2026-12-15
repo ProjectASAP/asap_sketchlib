@@ -1885,6 +1885,49 @@ mod univmon_cell_tests {
         check_top_k(true);
     }
 
+    /// A light pair that collides with a heavy pair in one row's UnivMon
+    /// cell must not collide in the other rows too, or the median over rows
+    /// cannot remove it, from `query_frequency` or from `query_top_k`. With
+    /// 1×16 Count Sketches in 2 layers a light item lands on the heavy one's
+    /// counter with probability about 1/32 per row; three rows read it
+    /// inflated only when two of them collide. Hashed alike in every row,
+    /// three rows would read exactly as often inflated as one.
+    #[test]
+    fn univmon_rows_do_not_repeat_a_pair_collision() {
+        for standard in [false, true] {
+            let inflated = |rows: usize| {
+                let (mut frequency, mut top_k) = (0, 0);
+                for m in 1..=600u64 {
+                    let cell = HydraCounter::UnivMon(UnivMon::new(4, 1, 16, 2));
+                    let mut hydra = Hydra::with_schema(rows, 1, ["g"], cell).unwrap();
+                    if standard {
+                        hydra = hydra.with_standard_update().unwrap();
+                    }
+                    hydra.update(&["x"], &DataInput::U64(0), Some(100)).unwrap();
+                    hydra.update(&["x"], &DataInput::U64(m), None).unwrap();
+                    if hydra
+                        .query_frequency(&[Some("x")], &DataInput::U64(m))
+                        .unwrap()
+                        != 1.0
+                    {
+                        frequency += 1;
+                    }
+                    let reported = hydra.query_top_k(&[Some("x")], 2).unwrap();
+                    if !reported.contains(&(OwnedDataInput::U64(m), 1.0)) {
+                        top_k += 1;
+                    }
+                }
+                (frequency, top_k)
+            };
+            let (one, three) = (inflated(1), inflated(3));
+            assert!(one.0 > 0, "standard={standard}: no light item collided");
+            assert!(
+                3 * three.0 < one.0 && 3 * three.1 < one.1,
+                "standard={standard}: inflated (frequency, top-k) {three:?}/600 over 3 rows, {one:?}/600 over 1 row"
+            );
+        }
+    }
+
     /// With one column every subpopulation shares every cell. Keyed by
     /// `(Q, m)` the cells still tell `{g = x}` from `{g = y}`; keyed by `m`
     /// alone both would read the same cell contents and answer identically.
