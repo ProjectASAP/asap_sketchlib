@@ -1639,9 +1639,9 @@ mod univmon_cell_tests {
         let cell = HydraCounter::UnivMon(UnivMon::new(64, 3, 512, 8));
         let hydra = Hydra::with_schema(3, cols, SCHEMA, cell).expect("valid schema");
         if one_layer {
-            hydra.with_one_layer_update().expect("UnivMon cells")
-        } else {
             hydra
+        } else {
+            hydra.with_standard_update().expect("UnivMon cells")
         }
     }
 
@@ -1824,8 +1824,8 @@ mod univmon_cell_tests {
         for one_layer in [false, true] {
             let cell = HydraCounter::UnivMon(UnivMon::new(16, 3, 512, 4));
             let mut hydra = Hydra::with_schema(3, 1, ["g"], cell).expect("valid schema");
-            if one_layer {
-                hydra = hydra.with_one_layer_update().expect("UnivMon cells");
+            if !one_layer {
+                hydra = hydra.with_standard_update().expect("UnivMon cells");
             }
             let mut add = |g: &str, m: u64, times: usize| {
                 for _ in 0..times {
@@ -1983,10 +1983,34 @@ mod univmon_cell_tests {
     }
 
     #[test]
-    fn one_layer_update_needs_univmon_cells() {
+    fn standard_update_needs_univmon_cells() {
         let cell = HydraCounter::CountMinSketch(Default::default());
         let hydra = Hydra::with_schema(3, 8, ["g"], cell).unwrap();
-        assert!(hydra.with_one_layer_update().is_err());
+        assert!(hydra.with_standard_update().is_err());
+    }
+
+    /// UnivMon cells take the one-layer update unless asked otherwise.
+    #[test]
+    fn univmon_cells_default_to_the_one_layer_update() {
+        let cell = HydraCounter::UnivMon(UnivMon::new(16, 3, 256, 4));
+        let mut default = Hydra::with_schema(3, 8, ["g"], cell.clone()).unwrap();
+        let mut standard = Hydra::with_schema(3, 8, ["g"], cell)
+            .unwrap()
+            .with_standard_update()
+            .unwrap();
+        for hydra in [&mut default, &mut standard] {
+            hydra.update(&["x"], &DataInput::U64(1), None).unwrap();
+        }
+        let terminal = |hydra: &Hydra| {
+            hydra
+                .cells
+                .as_slice()
+                .iter()
+                .any(|cell| matches!(cell, HydraCounter::UnivMon(u) if u.is_terminal()))
+        };
+        assert!(terminal(&default));
+        assert!(!terminal(&standard));
+        assert!(default.merge(&standard).is_err());
     }
 
     #[test]
@@ -1998,7 +2022,7 @@ mod univmon_cell_tests {
 
     /// A subpopulation whose cells hold no other subpopulation answers
     /// exactly as a standalone UnivMon fed that subpopulation's own `(Q, m)`
-    /// pairs: the grid routes every pair to the right cells.
+    /// pairs, one layer each: the grid routes every pair to the right cells.
     #[test]
     fn univmon_cells_count_each_subpopulation_s_own_pairs() {
         let records = stream();
@@ -2043,12 +2067,13 @@ mod univmon_cell_tests {
                 continue;
             }
             alone += 1;
-            let mut reference = HydraCounter::UnivMon(cell.clone());
+            let mut reference = cell.clone();
             let mut pair = Vec::new();
             for record in records.iter().filter(|r| contains(q, r)) {
                 cell_key_into(&subkey, &DataInput::U64(record.2), &mut pair);
-                reference.update(&DataInput::Bytes(&pair), None);
+                reference.update_weighted_terminal(&DataInput::Bytes(&pair), 1);
             }
+            let reference = HydraCounter::UnivMon(reference);
             for what in [
                 HydraQuery::L1Norm,
                 HydraQuery::L2Norm,
@@ -2088,15 +2113,116 @@ mod univmon_cell_tests {
         assert_eq!(found, expected);
     }
 
-    /// The one-layer layout survives the wire: a decoded Hydra keeps updating
-    /// one layer per record and still merges with its source.
+    /// Both layouts survive the wire: a decoded Hydra keeps updating the way
+    /// its source did and still merges with it. An empty grid decodes to the
+    /// default, one-layer layout.
     #[test]
-    fn one_layer_update_round_trips_the_wire() {
+    fn update_layouts_round_trip_the_wire() {
         let records = stream();
-        let mut hydra = univmon_hydra(16, true);
-        feed(&mut hydra, &records[..500]);
-        let mut decoded = Hydra::from_asapv1(&hydra.to_asapv1().unwrap()).unwrap();
-        feed(&mut decoded, &records[500..1000]);
-        decoded.merge(&hydra).expect("same layout");
+        for one_layer in [true, false] {
+            let mut hydra = univmon_hydra(16, one_layer);
+            let empty = Hydra::from_asapv1(&hydra.to_asapv1().unwrap()).unwrap();
+            feed(&mut hydra, &records[..500]);
+            let mut decoded = Hydra::from_asapv1(&hydra.to_asapv1().unwrap()).unwrap();
+            feed(&mut decoded, &records[500..1000]);
+            decoded.merge(&hydra).expect("same layout");
+            assert!(
+                empty.clone().merge(&univmon_hydra(16, true)).is_ok(),
+                "an empty grid decodes one-layer"
+            );
+        }
+    }
+
+    /// The heap G-sums (`query_key_from_heaps`) read only the subpopulation's
+    /// own heap keys, so colliding subpopulations add nothing, but keys the
+    /// heaps evicted are lost: no guarantee, and they can under-count. This
+    /// reports their error against exact on the fixed-seed stream with
+    /// `w = 64` (cells shared by several subpopulations) and holds them to
+    /// the band observed there.
+    fn check_heap_g_sums(one_layer: bool) {
+        let records = stream();
+        let mut hydra = univmon_hydra(64, one_layer);
+        feed(&mut hydra, &records);
+        let mut worst = [0.0f64; 4];
+        for q in subpopulations() {
+            let exact = exact_frequencies(&records, q);
+            let key = key_of(q);
+            let query =
+                |what: HydraQuery| hydra.query_key_from_heaps(&query_of(&key), &what).unwrap();
+            let l1 = g_sum(&exact, |f| f);
+            let truth = [
+                l1,
+                g_sum(&exact, |f| f * f).sqrt(),
+                g_sum(&exact, |_| 1.0),
+                l1.log2() - g_sum(&exact, |f| f * f.log2()) / l1,
+            ];
+            let estimates = [
+                query(HydraQuery::L1Norm),
+                query(HydraQuery::L2Norm),
+                query(HydraQuery::Cardinality),
+                query(HydraQuery::Entropy),
+            ];
+            for i in 0..4 {
+                let error = (estimates[i] - truth[i]) / truth[i];
+                worst[i] = if error.abs() > worst[i].abs() {
+                    error
+                } else {
+                    worst[i]
+                };
+            }
+        }
+        println!(
+            "heap G-sums, one_layer={one_layer}: worst relative error L1 {:+.3}, L2 {:+.3}, distinct {:+.3}, entropy {:+.3}",
+            worst[0], worst[1], worst[2], worst[3]
+        );
+        let band = HEAP_G_SUM_BAND;
+        for (name, error) in ["L1", "L2", "distinct", "entropy"].iter().zip(worst) {
+            assert!(error.abs() <= band, "{name}: worst relative error {error}");
+        }
+    }
+
+    /// The widest relative error the heap G-sums showed on this stream.
+    const HEAP_G_SUM_BAND: f64 = 1.0;
+
+    #[test]
+    fn heap_g_sums_per_subpopulation_against_exact() {
+        check_heap_g_sums(false);
+    }
+
+    #[test]
+    fn heap_g_sums_per_subpopulation_against_exact_with_one_layer_update() {
+        check_heap_g_sums(true);
+    }
+
+    /// Unlike the cell G-sums, the heap G-sums of two subpopulations sharing
+    /// every cell (`w = 1`) are each subpopulation's own.
+    #[test]
+    fn heap_g_sums_ignore_colliding_subpopulations() {
+        let cell = HydraCounter::UnivMon(UnivMon::new(16, 3, 512, 4));
+        let mut hydra = Hydra::with_schema(3, 1, ["g"], cell).unwrap();
+        for m in 0..4u64 {
+            for _ in 0..10 {
+                hydra.update(&["x"], &DataInput::U64(m), None).unwrap();
+            }
+        }
+        for m in 0..6u64 {
+            hydra
+                .update(&["y"], &DataInput::U64(100 + m), Some(5))
+                .unwrap();
+        }
+        let heap =
+            |g: &str, what: HydraQuery| hydra.query_key_from_heaps(&[Some(g)], &what).unwrap();
+        let cell = |g: &str, what: HydraQuery| hydra.query_key(&[Some(g)], &what).unwrap();
+        assert_eq!(heap("x", HydraQuery::L1Norm), 40.0);
+        assert_eq!(heap("y", HydraQuery::L1Norm), 30.0);
+        assert_eq!(heap("x", HydraQuery::Cardinality), 4.0);
+        assert_eq!(heap("y", HydraQuery::Cardinality), 6.0);
+        assert_eq!(cell("x", HydraQuery::L1Norm), 70.0, "the cell holds both");
+        assert!((heap("x", HydraQuery::Entropy) - 2.0).abs() < 1e-9);
+        assert!(
+            hydra
+                .query_key_from_heaps(&[Some("x")], &HydraQuery::Quantile(0.5))
+                .is_err()
+        );
     }
 }
