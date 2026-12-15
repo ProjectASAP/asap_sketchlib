@@ -15,7 +15,9 @@ signals a backwards-compatible change.
 - **Hydra-sketch on UnivMon cells** (VLDB 2022 Hydra, §4.4–§5): UnivMon
   cells now count `(subpopulation, value)` pairs (the paper's
   accuracy-improving heuristic), so two subpopulations sharing a cell keep
-  their own counts. New `Hydra::query_top_k` returns a subpopulation's `k`
+  their own counts. Each Hydra row's cell counts the pair under its row
+  index (heap keys grow by 4 bytes), so the median over rows also removes a
+  collision between two pairs of one subpopulation. New `Hydra::query_top_k` returns a subpopulation's `k`
   most frequent values with estimated counts; `Hydra::query_frequency`
   (`HydraQuery::Frequency`) now answers on UnivMon cells;
   `Hydra::query_key_from_heaps` reads a subpopulation's G-sums from its own

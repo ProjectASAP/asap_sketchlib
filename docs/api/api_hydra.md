@@ -46,7 +46,12 @@ paper's accuracy-improving heuristic (§5); other counters count `m`. The pair
 is one `bytes` key: the subkey's length (`u32`, little-endian), the subkey, a
 tag naming the value's `DataInput` variant and its little-endian bytes. The
 value's type is part of the key (`I64(5)` and `U64(5)` are different values);
-`Str` and `String` share a tag.
+`Str` and `String` share a tag. Row `i`'s cell counts the pair followed by `i`
+(`u32`, little-endian), so the `r` rows hash a pair independently: two pairs
+of one subpopulation that share a counter in one row's cell share one in
+another row only by chance, and the median over rows removes such a
+collision. Each heap key is therefore the pair plus 4 bytes; `query_top_k`
+strips the suffix.
 
 ## Query
 
