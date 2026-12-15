@@ -59,14 +59,15 @@ removes a colliding subpopulation:
 
 - Count-Min and Count Sketch cells store no keys. Following the paper's §5
   ("One Large Hash per (Q_i, m_j) Pair"), the pair is hashed once, with the
-  128-bit hash at seed index 0, and the hash is cut into substrings, one per
-  (Hydra row, cell row): `⌈log2 cols⌉` column bits, then a sign bit, taken
-  from the low bits upward, Hydra row by Hydra row. Each row's substrings are
-  packed in the layout the cell reads (`hash_layout_for_matrix`). The paper
-  relies on prior analyses showing that substrings of one long hash are
-  independent enough. A grid needing more than 128 bits hashes the pair again
-  with the word index (`u32`, little-endian, from 1) appended for each further
-  128 bits; a substring never straddles two words.
+  128-bit hash at seed index 0, and the hash is cut into one substring per
+  Hydra row, from the low bits up. Each substring is the cell's column bits
+  (`⌈log2 cols⌉` per cell row, cell row by cell row) followed by its sign
+  bits (one per cell row), packed in the layout the cell reads
+  (`hash_layout_for_matrix`). The paper relies on prior analyses showing that
+  different substrings of one long hash are independent enough. A grid
+  needing more than 128 bits hashes the pair again with the word index
+  (`u32`, little-endian, from 1) appended for each further 128 bits; a cell
+  row's column bits never straddle two words.
 - UnivMon cells keep their keys in heaps and re-hash them at query time, so
   row `i`'s cell counts the pair followed by `i` (`u32`, little-endian). Each
   heap key is therefore the pair plus 4 bytes; `query_top_k` strips the
