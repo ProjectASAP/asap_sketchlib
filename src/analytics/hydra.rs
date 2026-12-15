@@ -36,13 +36,18 @@ impl HydraCell {
     }
 }
 
-/// `d` rows, `w` columns and schema arity `a` of a Hydra, and its cells.
+/// `d` rows, `w` columns and schema arity `a` of a Hydra, its cells, and
+/// how UnivMon cells are updated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HydraParams {
     pub rows: usize,
     pub cols: usize,
     pub arity: usize,
     pub cell: HydraCell,
+    /// Whether UnivMon cells take the standard update
+    /// ([`Hydra::with_standard_update`]); false, the default, prices the
+    /// one-layer update. Other cells have one layout.
+    pub standard_update: bool,
 }
 
 impl Default for HydraParams {
@@ -52,6 +57,7 @@ impl Default for HydraParams {
             cols: 1024,
             arity: 1,
             cell: HydraCell::CountMin(MatrixParams::default()),
+            standard_update: false,
         }
     }
 }
@@ -216,7 +222,12 @@ impl SketchAnalytics for Hydra {
     }
 
     fn theoretical_update_ops(params: &HydraParams, data: &HydraData) -> f64 {
-        let inner = params.cell.cell().update(&data.cell);
+        let inner = match params.cell {
+            HydraCell::UnivMon(p) if !params.standard_update => {
+                super::univmon::one_layer_update_ops(&p)
+            }
+            _ => params.cell.cell().update(&data.cell),
+        };
         subkeys(params.arity) * params.rows as f64 * (1.0 + inner)
     }
 
@@ -431,6 +442,7 @@ impl SketchAnalytics for Hydra {
             cols: (cols as usize).next_power_of_two(),
             arity,
             cell,
+            standard_update: false,
         })
     }
 }
