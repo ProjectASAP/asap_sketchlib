@@ -469,6 +469,23 @@ impl UnivMon {
         self.total_weight as f64
     }
 
+    /// Returns the estimated frequency of `key`: the Count Sketch estimate of
+    /// layer 0, which sees every key, in standard mode, and of the key's own
+    /// stratum, the only layer it reaches, in terminal mode.
+    pub fn estimate_frequency(&self, key: &DataInput) -> f64 {
+        let layer = if self.update_mode == UnivMonUpdateMode::Terminal {
+            self.bottom_layer_for(key)
+        } else {
+            0
+        };
+        self.layer_sketches[layer].estimate(key)
+    }
+
+    /// Whether this state was fed by [`Self::update_weighted_terminal`].
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.update_mode == UnivMonUpdateMode::Terminal
+    }
+
     /// Returns the estimated L2 norm: layer 0's Count Sketch F2 estimate in
     /// standard mode, the summed strata's F2 estimates in terminal mode.
     /// Error bounds: `docs/api/api_univmon.md`.

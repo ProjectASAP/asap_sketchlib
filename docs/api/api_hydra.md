@@ -15,13 +15,29 @@ fans its row out into all `2^D - 1` non-empty subpopulations.
 
 ```rust
 fn with_schema<S, I>(rows: usize, cols: usize, schema: I, prototype: HydraCounter) -> Result<Self, String>
+fn with_one_layer_update(self) -> Result<Self, String>
 ```
+
+`with_one_layer_update` makes UnivMon cells take the paper's one-layer update
+(§5): each `(Q, m)` pair updates only the deepest layer it is sampled into
+(`UnivMon::update_weighted_terminal`), one Count Sketch and heap per cell
+instead of two on average, and queries rebuild the sampled layers. `Err` for
+other counters. A decoded grid takes the layout of its cells. The terminal
+layout reads entropy high while the heaps are incomplete (see
+[UnivMon](./api_univmon.md)), so the standard update stays the default.
 
 ## Insert/Update
 
 ```rust
 fn update(&mut self, key: &[&str], value: &DataInput, count: Option<i32>) -> Result<(), String>
 ```
+
+UnivMon cells count the pair `(Q, m)` of the subpopulation and the value, the
+paper's accuracy-improving heuristic (§5); other counters count `m`. The pair
+is one `bytes` key: the subkey's length (`u32`, little-endian), the subkey, a
+tag naming the value's `DataInput` variant and its little-endian bytes. The
+value's type is part of the key (`I64(5)` and `U64(5)` are different values);
+`Str` and `String` share a tag.
 
 ## Query
 
@@ -30,8 +46,26 @@ fn query_key(&self, key: &[Option<&str>], query: &HydraQuery) -> Result<f64, Str
 fn query_frequency(&self, key: &[Option<&str>], value: &DataInput) -> Result<f64, String>
 fn query_cdf(&self, key: &[Option<&str>], threshold: f64) -> Result<f64, String>
 fn query_group_total(&self, key: &[Option<&str>]) -> Result<f64, String>
+fn query_top_k(&self, key: &[Option<&str>], k: usize) -> Result<Vec<(OwnedDataInput, f64)>, String>
 fn schema(&self) -> &[String]
 ```
+
+UnivMon cells (Hydra-sketch, §4.4):
+
+- `query_frequency` returns the median over rows of the `(Q, m)` counter: the
+  Count Sketch estimate of layer 0 (of the pair's own layer under the
+  one-layer update). Colliding subpopulations add only Count Sketch noise,
+  never their own counts of `m`.
+- `query_top_k` collects the heap keys of the subpopulation from every layer
+  of its `r` cells, estimates each as `query_frequency` does, and returns the
+  `k` largest (positive estimates only, ties broken on the encoded key),
+  values decoded back to `OwnedDataInput`. Other counters return an error.
+- The G-sums (`L1Norm`, `L2Norm`, `Cardinality`, `Entropy`) are read from the
+  whole cell. Over `(Q, m)` keys a cell's G-sum is the queried
+  subpopulation's `G_i` plus each colliding subpopulation's own G-sum, the
+  noise term of the paper's Theorem 2, so with probability `1 − δ`
+  `G_i(1 − ε_US) ≤ Ĝ_i ≤ G_i(1 + ε_US) + ε·G_S`, where `G_S` is the G-sum
+  over every subpopulation of the stream (the post-fan-out mass).
 
 A key is positional and full width: one value per column on `update`, and on a
 query `Some(v)` to constrain a column or `None` to leave it free, with at least
@@ -67,7 +101,14 @@ Negative counts void the bound.
 fn merge(&mut self, other: &Hydra) -> Result<(), String>
 ```
 
-`Err` when KLL cells differ in `k` or `m`.
+`Err` when KLL cells differ in `k` or `m`, and when one grid takes the
+one-layer update and the other does not.
+
+UnivMon cells merge their counters and rebuild each heap from both inputs'
+candidates, so frequencies, L1 and L2 equal one grid built over the union.
+The paper's heap-only merge (§5) is not offered: it leaves the Count Sketch
+counters holding one input's data, so L2, frequency estimates and every later
+update would read partial counters.
 
 ## Serialization
 

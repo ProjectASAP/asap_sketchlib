@@ -12,6 +12,17 @@ signals a backwards-compatible change.
 
 ### Added
 
+- **Hydra-sketch on UnivMon cells** (VLDB 2022 Hydra, §4.4–§5): UnivMon
+  cells now count `(subpopulation, value)` pairs (the paper's
+  accuracy-improving heuristic), so two subpopulations sharing a cell keep
+  their own counts. New `Hydra::query_top_k` returns a subpopulation's `k`
+  most frequent values with estimated counts; `Hydra::query_frequency`
+  (`HydraQuery::Frequency`) now answers on UnivMon cells; and
+  `Hydra::with_one_layer_update` opts into the paper's one-layer update.
+  The `HydraUnivMon` capability row gains `ItemFrequency` (merge as if built
+  over the union) and `TopK` (approximate). New `UnivMon::estimate_frequency`.
+  UnivMon cells' heap keys are now `bytes`; the G-sums keep Theorem 2's bound.
+
 - **Zero-copy sketch views** (`views` module): `DdSketch`, `Kll<f64>` and
   `CountMinF64` write `to_view_bytes` (little-endian fixed fields, 8-byte
   aligned arrays; DDSketch bucket counts at the narrowest of `u8`/`u16`/`u32`/`u64`
