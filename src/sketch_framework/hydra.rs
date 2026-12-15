@@ -1722,15 +1722,16 @@ mod tests {
     }
 }
 
-/// Universal-sketch cells (the Hydra-sketch of the paper): `(Q, m)` keying,
-/// per-subpopulation item frequency and top-k, G-sums, merge and the one-layer
-/// update. Deterministic: fixed seeds, no wall-clock assertions.
+/// `(Q, m)`-keyed cells: universal-sketch cells (the Hydra-sketch of the
+/// paper) with per-subpopulation item frequency, top-k, G-sums, merge and the
+/// one-layer update, and Count-Min / Count Sketch cells with item frequency.
+/// Deterministic: fixed seeds, no wall-clock assertions.
 #[cfg(test)]
-mod univmon_cell_tests {
+mod pair_key_tests {
     use super::*;
-    use crate::UnivMon;
     use crate::common::OwnedDataInput;
     use crate::test_utils::sample_zipf_u64;
+    use crate::{CountMinSketch, CountSketch, FastPath, UnivMon};
     use std::collections::HashMap;
 
     /// Theorem 2, `G_i(1 − ε_US) ≤ Ĝ_i ≤ G_i(1 + ε_US) + ε·G_S`, at these
@@ -2175,19 +2176,10 @@ mod univmon_cell_tests {
         assert!(hydra.query_top_k(&[Some("x")], 3).is_err());
     }
 
-    /// A subpopulation whose cells hold no other subpopulation answers
-    /// exactly as the median of standalone UnivMons, one per row, each fed
-    /// that subpopulation's own `(Q, m)` pairs keyed for its row, one layer
-    /// each: the grid routes every pair to the right cells.
-    #[test]
-    fn univmon_cells_count_each_subpopulation_s_own_pairs() {
-        let records = stream();
-        let cell = UnivMon::new(64, 3, 512, 8);
-        let mut hydra = Hydra::with_schema(3, 256, SCHEMA, HydraCounter::UnivMon(cell.clone()))
-            .expect("valid schema");
-        feed(&mut hydra, &records);
-        // Every subpopulation the stream writes: `{a}`, `{b}` and `{a, b}`.
-        let written: Vec<MatrixHash> = (0..A_VALUES)
+    /// The grid hash of every subpopulation the stream writes: `{a}`, `{b}`
+    /// and `{a, b}`.
+    fn every_written_subkey_hash(hydra: &Hydra) -> Vec<MatrixHash> {
+        (0..A_VALUES)
             .flat_map(|a| (0..B_VALUES).map(move |b| (a, b)))
             .flat_map(|(a, b)| {
                 let (a, b) = (a.to_string(), b.to_string());
@@ -2205,7 +2197,21 @@ mod univmon_cell_tests {
                     .unwrap()
                     .1
             })
-            .collect();
+            .collect()
+    }
+
+    /// A subpopulation whose cells hold no other subpopulation answers
+    /// exactly as the median of standalone UnivMons, one per row, each fed
+    /// that subpopulation's own `(Q, m)` pairs keyed for its row, one layer
+    /// each: the grid routes every pair to the right cells.
+    #[test]
+    fn univmon_cells_count_each_subpopulation_s_own_pairs() {
+        let records = stream();
+        let cell = UnivMon::new(64, 3, 512, 8);
+        let mut hydra = Hydra::with_schema(3, 256, SCHEMA, HydraCounter::UnivMon(cell.clone()))
+            .expect("valid schema");
+        feed(&mut hydra, &records);
+        let written = every_written_subkey_hash(&hydra);
 
         let mut alone = 0;
         for q in subpopulations() {
@@ -2408,5 +2414,130 @@ mod univmon_cell_tests {
                 .query_key_from_heaps(&[Some("x")], &HydraQuery::Quantile(0.5))
                 .is_err()
         );
+    }
+
+    fn count_matrix_cells() -> [(&'static str, HydraCounter); 2] {
+        [
+            (
+                "Count-Min",
+                HydraCounter::CountMinSketch(
+                    CountMinSketch::<Vector2D<i32>, FastPath>::with_dimensions(3, 512),
+                ),
+            ),
+            (
+                "Count Sketch",
+                HydraCounter::CountSketch(CountSketch::<Vector2D<i32>, FastPath>::with_dimensions(
+                    3, 512,
+                )),
+            ),
+        ]
+    }
+
+    /// With one column every subpopulation shares every cell. Count-Min and
+    /// Count Sketch cells keyed by `(Q, m)` still count `m` inside its own
+    /// subpopulation only; keyed by `m` alone, `{g = x}` would read
+    /// `{g = y}`'s 100 records of item 2.
+    #[test]
+    fn count_matrix_cells_keep_colliding_subpopulations_apart() {
+        for (name, cell) in count_matrix_cells() {
+            let mut hydra = Hydra::with_schema(3, 1, ["g"], cell).unwrap();
+            let mut add = |g: &str, m: u64, times: usize| {
+                for _ in 0..times {
+                    hydra.update(&[g], &DataInput::U64(m), None).unwrap();
+                }
+            };
+            add("x", 1, 100);
+            add("y", 2, 100);
+            add("x", 3, 5);
+            add("y", 3, 7);
+            let freq = |g: &str, m: u64| {
+                hydra
+                    .query_frequency(&[Some(g)], &DataInput::U64(m))
+                    .unwrap()
+            };
+            assert_eq!(freq("x", 2), 0.0, "{name}: item 2 never occurs in x");
+            assert_eq!(freq("y", 1), 0.0, "{name}: item 1 never occurs in y");
+            assert_eq!(freq("x", 1), 100.0, "{name}");
+            assert_eq!(freq("x", 3), 5.0, "{name}");
+            assert_eq!(freq("y", 3), 7.0, "{name}");
+        }
+    }
+
+    /// A subpopulation whose cells hold no other subpopulation answers item
+    /// frequencies exactly as a standalone counter fed its own `(Q, m)` pairs.
+    #[test]
+    fn count_matrix_cells_count_each_subpopulation_s_own_pairs() {
+        let records = stream();
+        for (name, cell) in count_matrix_cells() {
+            let mut hydra = Hydra::with_schema(3, 256, SCHEMA, cell.clone()).unwrap();
+            feed(&mut hydra, &records);
+            let written = every_written_subkey_hash(&hydra);
+            let mut alone = 0;
+            for q in subpopulations() {
+                let key = key_of(q);
+                let query = query_of(&key);
+                let (subkey, hash) = hydra.subkey_hash(&query).unwrap();
+                let shared = (0..hydra.rows).any(|row| {
+                    let col = hydra.cells.col_for_row(&hash, row);
+                    written
+                        .iter()
+                        .filter(|other| hydra.cells.col_for_row(*other, row) == col)
+                        .count()
+                        > 1
+                });
+                if shared {
+                    continue;
+                }
+                alone += 1;
+                let mut reference = cell.clone();
+                let mut pair = Vec::new();
+                for record in records.iter().filter(|r| contains(q, r)) {
+                    cell_key_into(&subkey, &DataInput::U64(record.2), &mut pair);
+                    reference.update(&DataInput::Bytes(&pair), None);
+                }
+                for m in [5000 + q.0, 0, 1, 7] {
+                    cell_key_into(&subkey, &DataInput::U64(m), &mut pair);
+                    let own = reference
+                        .query(&HydraQuery::Frequency(DataInput::Bytes(&pair)))
+                        .unwrap();
+                    let grid = hydra.query_frequency(&query, &DataInput::U64(m)).unwrap();
+                    assert_eq!(grid, own, "{name} {q:?} item {m}");
+                }
+            }
+            assert!(
+                alone > 0,
+                "{name}: no subpopulation has its cells to itself"
+            );
+        }
+    }
+
+    /// Item frequency per subpopulation on the Zipf stream with `w = 64`
+    /// (cells shared): Count-Min never under-counts, and both stay within
+    /// `ε·N_S` of the truth, `N_S` the post-fan-out mass.
+    #[test]
+    fn count_matrix_item_frequency_per_subpopulation() {
+        let records = stream();
+        let stream_mass = 3.0 * records.len() as f64;
+        for (name, cell) in count_matrix_cells() {
+            let mut hydra = Hydra::with_schema(3, 64, SCHEMA, cell).unwrap();
+            feed(&mut hydra, &records);
+            for q in subpopulations() {
+                let exact = exact_frequencies(&records, q);
+                let key = key_of(q);
+                for m in [5000 + q.0, 6000 + 4 * q.0, 0, 1, 2, 50, 299] {
+                    let f = *exact.get(&m).unwrap_or(&0) as f64;
+                    let estimate = hydra
+                        .query_frequency(&query_of(&key), &DataInput::U64(m))
+                        .unwrap();
+                    if name == "Count-Min" {
+                        assert!(estimate >= f, "{name} {q:?} item {m}: {estimate} < {f}");
+                    }
+                    assert!(
+                        (estimate - f).abs() <= EPS * stream_mass,
+                        "{name} {q:?} item {m}: {estimate} vs {f}"
+                    );
+                }
+            }
+        }
     }
 }
