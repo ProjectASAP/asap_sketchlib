@@ -2463,6 +2463,52 @@ mod pair_key_tests {
         }
     }
 
+    /// A light pair that collides with a heavy pair in one row's cell must
+    /// not collide in the other rows too, or the median over rows cannot
+    /// remove it. With one-row, 16-column cells a light item lands on the
+    /// heavy one's column with probability 1/16 per row; one Hydra row
+    /// reads it inflated that often, three rows only when two of them
+    /// collide, about 3/256. Hashed alike in every row, three rows would
+    /// read exactly as often inflated as one.
+    #[test]
+    fn count_matrix_rows_do_not_repeat_a_pair_collision() {
+        let cells = [
+            (
+                "Count-Min",
+                HydraCounter::CountMinSketch(
+                    CountMinSketch::<Vector2D<i32>, FastPath>::with_dimensions(1, 16),
+                ),
+            ),
+            (
+                "Count Sketch",
+                HydraCounter::CountSketch(CountSketch::<Vector2D<i32>, FastPath>::with_dimensions(
+                    1, 16,
+                )),
+            ),
+        ];
+        for (name, cell) in cells {
+            let inflated = |rows: usize| {
+                (1..=600u64)
+                    .filter(|&m| {
+                        let mut hydra = Hydra::with_schema(rows, 1, ["g"], cell.clone()).unwrap();
+                        hydra.update(&["x"], &DataInput::U64(0), Some(100)).unwrap();
+                        hydra.update(&["x"], &DataInput::U64(m), None).unwrap();
+                        hydra
+                            .query_frequency(&[Some("x")], &DataInput::U64(m))
+                            .unwrap()
+                            != 1.0
+                    })
+                    .count()
+            };
+            let (one, three) = (inflated(1), inflated(3));
+            assert!(one > 0, "{name}: no light item collided with the heavy one");
+            assert!(
+                3 * three < one,
+                "{name}: {three}/600 inflated over 3 rows, {one}/600 over 1 row"
+            );
+        }
+    }
+
     /// A subpopulation whose cells hold no other subpopulation answers item
     /// frequencies exactly as a standalone counter fed its own `(Q, m)` pairs.
     #[test]
