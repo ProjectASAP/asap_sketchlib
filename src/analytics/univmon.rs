@@ -175,6 +175,13 @@ fn layer_update_ops(rows: usize, heap_size: usize) -> f64 {
     3.0 * rows as f64 + est_count_sketch(rows) + heap_update_ops(heap_size) + 1.0
 }
 
+/// One update under the one-layer (terminal) layout,
+/// [`UnivMon::update_weighted_terminal`]: the bookkeeping and exactly one
+/// layer's share, where the standard update reaches `λ(L)` layers.
+pub(crate) fn one_layer_update_ops(params: &UnivMonParams) -> f64 {
+    1.0 + layer_update_ops(params.rows, params.heap_size)
+}
+
 /// One layer's share of a merge: the counters, the two flags, both heaps
 /// read into a set, the heap's `c` residents cleared, each of up to `2c` keys
 /// re-estimated into it, and the flag written.
