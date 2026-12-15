@@ -2,12 +2,13 @@
 //! schema.
 
 use super::cardinality::HllParams;
-use super::count_matrix::{MatrixParams, collision_probability};
+use super::count_matrix::{MatrixParams, collision_probability, count_sketch_error};
 use super::frameworks::{Cell, CellData, split_delta};
 use super::quantiles::KllParams;
 use super::univmon::UnivMonParams;
 use super::{
-    ErrorBound, ErrorMetric, SketchAnalytics, StatisticKind, is_positive, p_med, sort_ops,
+    ErrorBound, ErrorMetric, SketchAnalytics, StatisticKind, est_count_sketch, is_positive, p_med,
+    sort_ops,
 };
 use crate::Hydra;
 use crate::input::HydraCounter;
@@ -64,6 +65,10 @@ pub struct HydraData {
     pub total_weight: Option<u64>,
     /// The schema labels' total length in bytes, escapes included.
     pub label_bytes: Option<usize>,
+    /// The most bytes one record's key-column values take, escapes
+    /// included. With `label_bytes` and the cell's `flow.key_bytes` it sizes
+    /// the `(Q, m)` keys UnivMon cells keep in their heaps.
+    pub key_value_bytes: Option<usize>,
     /// A lower bound on `N_Q`, the queried subpopulation's weight.
     pub group_weight: Option<u64>,
     /// A lower bound on `D_Q`, its distinct values.
@@ -87,6 +92,12 @@ const KLL_CONTRACT: &str = "hydra_kll_cell_mixture_rank_median_binomial_v1";
 const UM_TOTAL_CONTRACT: &str = "hydra_univmon_total_markov_median_binomial_v1";
 const UM_L2_CONTRACT: &str = "hydra_univmon_l2_collision_median_binomial_v1";
 const UM_DISTINCT_CONTRACT: &str = "hydra_univmon_distinct_collision_median_binomial_v1";
+const UM_ITEM_CONTRACT: &str = "hydra_univmon_pair_count_sketch_markov_median_binomial_v1";
+const UM_TOP_K_CONTRACT: &str = "hydra_univmon_pair_count_sketch_top_k_union_v1";
+
+/// The widest value a `(Q, m)` key carries, a 128-bit number, for a value
+/// whose `flow.key_bytes` is 0.
+const WIDEST_NUMBER_BYTES: usize = 16;
 
 /// `2^a − 1`, the subkeys one update writes.
 fn subkeys(arity: usize) -> f64 {
@@ -127,6 +138,45 @@ fn median_bound(
     })
 }
 
+/// The most bytes a UnivMon cell's `(Q, m)` key owns: the `u32` subkey
+/// length, the longest subkey (every label and value, a `:` each and a `;`
+/// between), the value's tag and the value, a number counted at its widest.
+fn pair_key_bytes(params: &HydraParams, data: &HydraData) -> Option<usize> {
+    let subkey = data.label_bytes? + data.key_value_bytes? + (2 * params.arity).saturating_sub(1);
+    let value = match data.cell.flow.key_bytes? {
+        0 => WIDEST_NUMBER_BYTES,
+        bytes => bytes,
+    };
+    Some(size_of::<u32>() + subkey + 1 + value)
+}
+
+/// A UnivMon cell's frequency estimate of a `(Q, m)` pair, for `keys`
+/// pairs at once. One row: with probability at least `1 − q·w/4` the cell
+/// holds at most `N_Q + 4(2^a − 1)N/w ≤ N(1 + share)` of mass, and the
+/// pair's Count Sketch (layer 0, or its own stratum under the one-layer
+/// update) errs by at most `ε_in·‖f‖₂ ≤ ε_in·‖f‖₁`, so by
+/// `ε_in(1 + share)·N`. The median fails when most rows collide or any of
+/// the `d·keys` Count Sketch estimates fails.
+fn univmon_pair_error(
+    params: &HydraParams,
+    cell: &UnivMonParams,
+    keys: f64,
+    delta: Option<f64>,
+    contract: &'static str,
+) -> Option<ErrorBound> {
+    let own = p_med(params.rows, row_failure(params));
+    let q = collision_probability(cell.cols, true);
+    let (inner, total) = split_delta(own, params.rows as f64 * keys, delta, |delta| {
+        count_sketch_error(cell.rows, q, delta, contract)
+    })?;
+    Some(ErrorBound {
+        metric: ErrorMetric::L1,
+        epsilon: inner.epsilon * (1.0 + collision_share(params)),
+        delta: Some(total),
+        contract,
+    })
+}
+
 /// `C_total`: the most ops one cell's group total costs, a Count-Min row-0
 /// sum or a KLL's per-level count.
 fn total_mass_ops(cell: &HydraCell, data: &HydraData) -> Option<f64> {
@@ -146,7 +196,15 @@ impl SketchAnalytics for Hydra {
 
     fn theoretical_memory_bytes(params: &HydraParams, data: &HydraData) -> Option<usize> {
         let cells = params.rows * params.cols;
-        let heap = params.cell.cell().heap(&data.cell)?;
+        let heap = match params.cell {
+            // UnivMon heaps keep `(Q, m)` keys, sized from the schema.
+            HydraCell::UnivMon(_) => {
+                let mut cell = data.cell;
+                cell.flow.key_bytes = Some(pair_key_bytes(params, data)?);
+                params.cell.cell().heap(&cell)?
+            }
+            _ => params.cell.cell().heap(&data.cell)?,
+        };
         let labels = (2 * params.arity * size_of::<String>())
             .saturating_add(data.label_bytes?.saturating_mul(2));
         Some(
@@ -176,6 +234,20 @@ impl SketchAnalytics for Hydra {
             }
             (HydraCell::Kll(_), StatisticKind::Rank) => {
                 cell.query(StatisticKind::Quantile, &data.cell)?
+            }
+            // The stratum lookup and one Count Sketch estimate of the pair.
+            (HydraCell::UnivMon(p), StatisticKind::ItemFrequency) => 1.0 + est_count_sketch(p.rows),
+            // Every layer's heap of every row's cell is scanned, and each
+            // candidate is estimated as ItemFrequency is.
+            (HydraCell::UnivMon(p), StatisticKind::TopK) => {
+                let heap = data
+                    .cell
+                    .flow
+                    .distinct
+                    .map_or(p.heap_size, |distinct| p.heap_size.min(distinct as usize));
+                let candidates = (params.rows * p.layers * heap) as f64;
+                let per_candidate = d * (1.0 + est_count_sketch(p.rows)) + 2.0 * d + sort_ops(d);
+                return Some(candidates * (1.0 + per_candidate));
             }
             (HydraCell::UnivMon(_), StatisticKind::FrequencyEntropy)
             | (HydraCell::UnivMon(_), StatisticKind::Total)
@@ -256,6 +328,14 @@ impl SketchAnalytics for Hydra {
                 )?),
                 contract: UM_TOTAL_CONTRACT,
             }),
+            (HydraCell::UnivMon(p), StatisticKind::ItemFrequency) => {
+                univmon_pair_error(params, p, 1.0, delta, UM_ITEM_CONTRACT)
+            }
+            // Each reported count as ItemFrequency, over every pair a cell holds.
+            (HydraCell::UnivMon(p), StatisticKind::TopK) => {
+                let keys = data.cell.flow.distinct? as f64;
+                univmon_pair_error(params, p, keys.max(1.0), delta, UM_TOP_K_CONTRACT)
+            }
             (HydraCell::UnivMon(_), StatisticKind::FrequencyL2) => {
                 let collided = share * data.total_weight? as f64 / data.group_l2?;
                 median_bound(
