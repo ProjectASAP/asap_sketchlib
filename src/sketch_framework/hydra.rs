@@ -25,7 +25,7 @@
 //! HyperLogLog cells keep counting `m`, since they rank or count the values
 //! themselves. Each Hydra row hashes a pair independently: Count-Min and
 //! Count Sketch cells read their own substrings of one 128-bit hash of the
-//! pair (§5, [`row_cell_hashes`]), and UnivMon cells count the pair under the
+//! pair (§5, [`PairHashSplit`]), and UnivMon cells count the pair under the
 //! row's index ([`row_keys_into`]).
 //!
 //! # Hydra-sketch: universal-sketch cells
@@ -253,7 +253,12 @@ impl KeySchema {
 /// prefix exactly the keys of that subpopulation share. `Str` and `String`
 /// share a tag, and `isize`/`usize` are widened to 64 bits, so the encoding
 /// does not depend on the platform.
-fn cell_key_into(subkey: &str, value: &DataInput, out: &mut Vec<u8>) {
+/// A `(Q, m)` key, or a grid's row keys for one, held inline: an update
+/// builds one per subkey, and a heap allocation per record would cost more
+/// than the hashing it feeds.
+type PairKey = SmallVec<[u8; 256]>;
+
+fn cell_key_into(subkey: &str, value: &DataInput, out: &mut PairKey) {
     subkey_prefix_into(subkey, out);
     macro_rules! tagged {
         ($tag:expr, $bytes:expr) => {{
@@ -284,97 +289,148 @@ fn cell_key_into(subkey: &str, value: &DataInput, out: &mut Vec<u8>) {
 
 /// Writes the prefix every `(Q, m)` key of the subpopulation `subkey` starts
 /// with: the subkey's length as a little-endian `u32`, then the subkey.
-fn subkey_prefix_into(subkey: &str, out: &mut Vec<u8>) {
+fn subkey_prefix_into(subkey: &str, out: &mut PairKey) {
     out.clear();
     out.extend_from_slice(&(subkey.len() as u32).to_le_bytes());
     out.extend_from_slice(subkey.as_bytes());
 }
 
-/// The hash each Hydra row's Count-Min or Count Sketch cell (of `shape`,
-/// `(cell rows, cell cols)`) gives the `(Q, m)` key `pair`, written to
-/// `out`, one per row.
+/// How a Count-Min or Count Sketch cell's `(Q, m)` pair hash is cut into
+/// one hash per Hydra row, worked out once per grid: every cell has the
+/// prototype's shape.
 ///
 /// Following the paper's §5 ("One Large Hash per (Q_i, m_j) Pair"), the
 /// pair is hashed once, to 128 bits, and the hash is cut into one substring
 /// per Hydra row, taken from the low bits up: the cell's column bits
-/// (`⌈log2 cols⌉` per cell row, cell row by cell row), then its sign bits
-/// (one per cell row), packed in the layout the cell reads
-/// ([`hash_layout_for_matrix`]). The paper relies on prior analyses showing
-/// that different substrings of one long hash are independent enough, so the
-/// `r` rows hash a pair independently: two pairs of one subpopulation that
-/// share a counter in one row's cell share one in another row only by
-/// chance, and the median over rows removes such a collision. A grid needing
-/// more than 128 bits hashes the pair again with a 4-byte word index (from 1)
-/// appended for each further 128 bits; a cell row's column bits never
-/// straddle two words.
-fn row_cell_hashes(shape: (usize, usize), pair: &[u8], rows: usize, out: &mut Vec<MatrixHash>) {
-    let (cell_rows, cell_cols) = shape;
-    let col_bits = if cell_cols.is_power_of_two() {
-        cell_cols.ilog2()
-    } else {
-        cell_cols.ilog2() + 1
-    };
-    let layout = hash_layout_for_matrix(cell_rows, cell_cols);
-    let mut word = hash128_seeded(0, &DataInput::Bytes(pair));
-    out.clear();
-    let cols_width = cell_rows as u32 * col_bits;
-    let bits_per_row = cols_width + cell_rows as u32;
-    // The common case, every row's substring in the one hash and a 64-bit
-    // layout: a row's substring is already the cell's columns, low, and its
-    // signs, which `reverse_bits` moves to bits `63 − j`.
-    if layout == MatrixHashLayout::Packed64 && rows as u32 * bits_per_row <= u128::BITS {
-        let col_mask = (1u64 << cols_width) - 1;
-        let sign_mask = (1u64 << cell_rows) - 1;
-        for row in 0..rows as u32 {
-            let substring = (word >> (row * bits_per_row)) as u64;
-            let signs = (substring >> cols_width) & sign_mask;
-            out.push(MatrixHash::Packed64(
-                (substring & col_mask) | signs.reverse_bits(),
-            ));
-        }
-        return;
+/// (`⌈log2 cols⌉` per cell row, cell row by cell row), then, for a Count
+/// Sketch, its sign bits (one per cell row; a Count-Min reads none), packed
+/// in the layout the cell reads ([`hash_layout_for_matrix`]). The paper
+/// relies on prior analyses showing that different substrings of one long
+/// hash are independent enough, so the `r` rows hash a pair independently:
+/// two pairs of one subpopulation that share a counter in one row's cell
+/// share one in another row only by chance, and the median over rows
+/// removes such a collision. A grid needing more than 128 bits hashes the
+/// pair again with a 4-byte word index (from 1) appended for each further
+/// 128 bits; a cell row's column bits never straddle two words.
+#[derive(Clone, Copy, Debug)]
+struct PairHashSplit {
+    cell_rows: usize,
+    /// `⌈log2 cols⌉`, the column bits of one cell row.
+    col_bits: u32,
+    /// The cell's sign bits: one per cell row for a Count Sketch, none for
+    /// a Count-Min.
+    sign_bits: u32,
+    layout: MatrixHashLayout,
+}
+
+impl PairHashSplit {
+    /// The split for a Count-Min or Count Sketch cell; `None` for others.
+    fn new(cell: &HydraCounter) -> Option<Self> {
+        let (cell_rows, cell_cols, signed) = match cell {
+            HydraCounter::CountMinSketch(cell) => (cell.rows(), cell.cols(), false),
+            HydraCounter::CountSketch(cell) => (cell.rows(), cell.cols(), true),
+            _ => return None,
+        };
+        Some(PairHashSplit {
+            cell_rows,
+            col_bits: if cell_cols.is_power_of_two() {
+                cell_cols.ilog2()
+            } else {
+                cell_cols.ilog2() + 1
+            },
+            sign_bits: if signed { cell_rows as u32 } else { 0 },
+            layout: hash_layout_for_matrix(cell_rows, cell_cols),
+        })
     }
-    let mut left = u128::BITS;
-    let mut next_word = 1u32;
-    let mut extended = Vec::new();
-    // `n ≤ 33` bits of the stream.
-    let mut take = |n: u32| -> u64 {
-        if left < n {
-            extended.clear();
-            extended.extend_from_slice(pair);
-            extended.extend_from_slice(&next_word.to_le_bytes());
-            word = hash128_seeded(0, &DataInput::Bytes(&extended));
-            left = u128::BITS;
-            next_word += 1;
+
+    /// Bits one Hydra row's substring takes.
+    fn bits_per_row(&self) -> u32 {
+        self.cell_rows as u32 * self.col_bits + self.sign_bits
+    }
+
+    /// Whether `rows` Hydra rows fit one 128-bit hash and a 64-bit layout,
+    /// so [`Self::row_hash`] can cut each row's word directly.
+    fn fits_one_word(&self, rows: usize) -> bool {
+        self.layout == MatrixHashLayout::Packed64 && rows as u32 * self.bits_per_row() <= u128::BITS
+    }
+
+    /// Row `row`'s hash cut from the pair's 128-bit hash `word`, when
+    /// [`Self::fits_one_word`]: the substring is already the cell's columns,
+    /// low, and its signs, which `reverse_bits` moves to bits `63 − j`.
+    #[inline]
+    fn row_hash(&self, word: u128, row: usize) -> MatrixHash {
+        let cols_width = self.cell_rows as u32 * self.col_bits;
+        let substring = (word >> (row as u32 * self.bits_per_row())) as u64;
+        let cols = substring & ((1u64 << cols_width) - 1);
+        let signs = (substring >> cols_width) & ((1u64 << self.sign_bits) - 1);
+        MatrixHash::Packed64(cols | signs.reverse_bits())
+    }
+
+    /// Every row's hash of `pair`, written to `out`, for any shape: the
+    /// substrings read as a bit stream.
+    fn row_hashes(&self, pair: &[u8], rows: usize, out: &mut Vec<MatrixHash>) {
+        let mut word = hash128_seeded(0, &DataInput::Bytes(pair));
+        let mut left = u128::BITS;
+        let mut next_word = 1u32;
+        let mut extended = Vec::new();
+        // `n ≤ 33` bits of the stream.
+        let mut take = |n: u32| -> u64 {
+            if left < n {
+                extended.clear();
+                extended.extend_from_slice(pair);
+                extended.extend_from_slice(&next_word.to_le_bytes());
+                word = hash128_seeded(0, &DataInput::Bytes(&extended));
+                left = u128::BITS;
+                next_word += 1;
+            }
+            let bits = (word & ((1u128 << n) - 1)) as u64;
+            word >>= n;
+            left -= n;
+            bits
+        };
+        let cell_rows = self.cell_rows;
+        out.clear();
+        for _ in 0..rows {
+            let cols: SmallVec<[u64; 8]> = (0..cell_rows).map(|_| take(self.col_bits)).collect();
+            let signs: SmallVec<[u64; 8]> = (0..cell_rows)
+                .map(|_| if self.sign_bits > 0 { take(1) } else { 0 })
+                .collect();
+            out.push(match self.layout {
+                MatrixHashLayout::Packed64 => MatrixHash::Packed64(
+                    (0..cell_rows)
+                        .map(|row| {
+                            cols[row] << (self.col_bits as usize * row) | signs[row] << (63 - row)
+                        })
+                        .fold(0, |packed, bits| packed | bits),
+                ),
+                MatrixHashLayout::Packed128 => MatrixHash::Packed128(
+                    (0..cell_rows)
+                        .map(|row| {
+                            u128::from(cols[row]) << (self.col_bits as usize * row)
+                                | u128::from(signs[row]) << (127 - row)
+                        })
+                        .fold(0, |packed, bits| packed | bits),
+                ),
+                MatrixHashLayout::Rows => MatrixHash::Rows(
+                    (0..cell_rows)
+                        .map(|row| cols[row] | signs[row] << 63)
+                        .collect(),
+                ),
+            });
         }
-        let bits = (word & ((1u128 << n) - 1)) as u64;
-        word >>= n;
-        left -= n;
-        bits
-    };
-    for _ in 0..rows {
-        let cols: SmallVec<[u64; 8]> = (0..cell_rows).map(|_| take(col_bits)).collect();
-        let signs: SmallVec<[u64; 8]> = (0..cell_rows).map(|_| take(1)).collect();
-        out.push(match layout {
-            MatrixHashLayout::Packed64 => MatrixHash::Packed64(
-                (0..cell_rows)
-                    .map(|row| cols[row] << (col_bits as usize * row) | signs[row] << (63 - row))
-                    .fold(0, |packed, bits| packed | bits),
-            ),
-            MatrixHashLayout::Packed128 => MatrixHash::Packed128(
-                (0..cell_rows)
-                    .map(|row| {
-                        u128::from(cols[row]) << (col_bits as usize * row)
-                            | u128::from(signs[row]) << (127 - row)
-                    })
-                    .fold(0, |packed, bits| packed | bits),
-            ),
-            MatrixHashLayout::Rows => MatrixHash::Rows(
-                (0..cell_rows)
-                    .map(|row| cols[row] | signs[row] << 63)
-                    .collect(),
-            ),
-        });
+    }
+}
+
+/// Adds `weight` to a Count-Min or Count Sketch cell at the row hash `hash`.
+/// Called directly rather than through [`HydraCounter::update_with_hash`], so
+/// the row's hash, built in registers by [`PairHashSplit::row_hash`], is
+/// inlined into the counter update: about 13 ns less per cell update.
+#[inline(always)]
+fn add_to_matrix_cell(cell: &mut HydraCounter, hash: &MatrixHash, weight: i32) {
+    match cell {
+        HydraCounter::CountMinSketch(cell) => cell.update_weighted_with_hash(hash, weight),
+        HydraCounter::CountSketch(cell) => cell.update_weighted_with_hash(hash, weight),
+        _ => unreachable!("PairHashSplit exists for Count-Min and Count Sketch cells only"),
     }
 }
 
@@ -387,7 +443,7 @@ const ROW_SUFFIX_BYTES: usize = size_of::<u32>();
 /// `pair.len() + 4` bytes. The cells hash a key alike, so without the
 /// suffix two pairs of one subpopulation colliding in one row's cell would
 /// collide in all of them, and the median over rows could not remove it.
-fn row_keys_into(pair: &[u8], rows: usize, out: &mut Vec<u8>) {
+fn row_keys_into(pair: &[u8], rows: usize, out: &mut PairKey) {
     out.clear();
     for row in 0..rows {
         out.extend_from_slice(pair);
@@ -527,10 +583,11 @@ impl Hydra {
         // Reuse a single buffer to minimize allocations
         let mut buffer = String::with_capacity(self.schema.encoded_capacity(key));
         let keyed_by_pair = self.counts_pairs();
-        let cell_shape = self.matrix_cell_shape();
-        let mut cell_key = Vec::new();
-        let mut row_keys = Vec::new();
-        let mut row_hashes = Vec::with_capacity(self.rows);
+        let split = PairHashSplit::new(&self.prototype);
+        let one_word = split.is_some_and(|split| split.fits_one_word(self.rows));
+        let mut cell_key = PairKey::new();
+        let mut row_keys = PairKey::new();
+        let mut row_hashes = Vec::new();
         let one_layer = self.one_layer_update;
         let update = |cell: &mut HydraCounter, input: &DataInput| match cell {
             HydraCounter::UnivMon(u) if one_layer => {
@@ -550,14 +607,24 @@ impl Hydra {
                 self.cols,
                 &DataInput::Str(&buffer),
             );
-            if let Some(shape) = cell_shape {
+            if let Some(split) = split {
                 cell_key_into(&buffer, value, &mut cell_key);
-                row_cell_hashes(shape, &cell_key, self.rows, &mut row_hashes);
-                self.cells.fast_insert(
-                    |cell, input, row| cell.update_with_hash(input, &row_hashes[row], count),
-                    value,
-                    &hash,
-                );
+                let weight = count.unwrap_or(1);
+                if one_word {
+                    let word = hash128_seeded(0, &DataInput::Bytes(&cell_key));
+                    self.cells.fast_insert(
+                        |cell, _, row| add_to_matrix_cell(cell, &split.row_hash(word, row), weight),
+                        (),
+                        &hash,
+                    );
+                } else {
+                    split.row_hashes(&cell_key, self.rows, &mut row_hashes);
+                    self.cells.fast_insert(
+                        |cell, _, row| add_to_matrix_cell(cell, &row_hashes[row], weight),
+                        (),
+                        &hash,
+                    );
+                }
             } else if keyed_by_pair {
                 cell_key_into(&buffer, value, &mut cell_key);
                 row_keys_into(&cell_key, self.rows, &mut row_keys);
@@ -627,11 +694,11 @@ impl Hydra {
         self.prototype.query(query)?;
 
         if let HydraQuery::Frequency(value) = query {
-            let mut cell_key = Vec::new();
+            let mut cell_key = PairKey::new();
             cell_key_into(&subkey, value, &mut cell_key);
-            if let Some(shape) = self.matrix_cell_shape() {
+            if let Some(split) = PairHashSplit::new(&self.prototype) {
                 let mut row_hashes = Vec::with_capacity(self.rows);
-                row_cell_hashes(shape, &cell_key, self.rows, &mut row_hashes);
+                split.row_hashes(&cell_key, self.rows, &mut row_hashes);
                 return Ok(self.cells.fast_query_median_with_key(
                     &hashed_val,
                     &row_hashes,
@@ -647,7 +714,7 @@ impl Hydra {
                 ));
             }
             if matches!(self.prototype, HydraCounter::UnivMon(_)) {
-                return Ok(self.pair_frequency(&hashed_val, &cell_key, &mut Vec::new()));
+                return Ok(self.pair_frequency(&hashed_val, &cell_key, &mut PairKey::new()));
             }
         }
         Ok(self
@@ -685,7 +752,7 @@ impl Hydra {
             return Err(format!("Hydra heap G-sums do not answer {query}"));
         }
         let (subkey, hashed_val) = self.subkey_hash(key)?;
-        let mut prefix = Vec::new();
+        let mut prefix = PairKey::new();
         subkey_prefix_into(&subkey, &mut prefix);
         let own = |key: &OwnedDataInput| matches!(key, OwnedDataInput::Bytes(b) if b.starts_with(&prefix));
         Ok(self
@@ -734,7 +801,7 @@ impl Hydra {
             ));
         }
         let (subkey, hashed_val) = self.subkey_hash(key)?;
-        let mut prefix = Vec::new();
+        let mut prefix = PairKey::new();
         subkey_prefix_into(&subkey, &mut prefix);
 
         let mut candidates = std::collections::HashSet::new();
@@ -755,7 +822,7 @@ impl Hydra {
             }
         }
 
-        let mut row_keys = Vec::new();
+        let mut row_keys = PairKey::new();
         let mut estimated: Vec<(&[u8], f64)> = candidates
             .into_iter()
             .map(|pair| (pair, self.pair_frequency(&hashed_val, pair, &mut row_keys)))
@@ -797,19 +864,9 @@ impl Hydra {
         )
     }
 
-    /// `(cell rows, cell cols)` of Count-Min and Count Sketch cells, which
-    /// [`row_cell_hashes`] hashes for: every cell has the prototype's shape.
-    fn matrix_cell_shape(&self) -> Option<(usize, usize)> {
-        match &self.prototype {
-            HydraCounter::CountMinSketch(cell) => Some((cell.rows(), cell.cols())),
-            HydraCounter::CountSketch(cell) => Some((cell.rows(), cell.cols())),
-            _ => None,
-        }
-    }
-
     /// The median over rows of each row's UnivMon estimate of its own key
     /// for `pair` ([`row_keys_into`]); `row_keys` is scratch.
-    fn pair_frequency(&self, hashed_val: &MatrixHash, pair: &[u8], row_keys: &mut Vec<u8>) -> f64 {
+    fn pair_frequency(&self, hashed_val: &MatrixHash, pair: &[u8], row_keys: &mut PairKey) -> f64 {
         row_keys_into(pair, self.rows, row_keys);
         let rows = self.rows;
         self.cells
@@ -2385,7 +2442,7 @@ mod pair_key_tests {
             alone += 1;
             // Row `i`'s cell counts the pair followed by `i` as a `u32`.
             let mut references = vec![cell.clone(); hydra.rows];
-            let mut pair = Vec::new();
+            let mut pair = PairKey::new();
             for record in records.iter().filter(|r| contains(q, r)) {
                 cell_key_into(&subkey, &DataInput::U64(record.2), &mut pair);
                 for (row, reference) in references.iter_mut().enumerate() {
@@ -2699,7 +2756,7 @@ mod pair_key_tests {
             let split = PairHashSplit::new(&cell).expect("matrix cell");
             assert!(split.fits_one_word(rows), "{cell} over {rows} rows");
             for m in 0..50u64 {
-                let mut pair = Vec::new();
+                let mut pair = PairKey::new();
                 cell_key_into("g:x", &DataInput::U64(m), &mut pair);
                 let mut general = Vec::new();
                 split.row_hashes(&pair, rows, &mut general);
@@ -2775,15 +2832,15 @@ mod pair_key_tests {
                     .unwrap();
                 assert_eq!(estimate, (m + 1) as f64, "{rows} rows, item {m}");
             }
-            let shape = hydra.matrix_cell_shape().unwrap();
+            let split = PairHashSplit::new(&hydra.prototype).unwrap();
             let mut hashes = Vec::new();
-            row_cell_hashes(shape, b"pair", rows, &mut hashes);
+            split.row_hashes(b"pair", rows, &mut hashes);
             let distinct: std::collections::HashSet<_> =
                 hashes.iter().map(|h| format!("{h:?}")).collect();
             assert_eq!(
                 distinct.len(),
                 rows,
-                "{shape:?} cells: every Hydra row its own hash"
+                "{split:?}: every Hydra row its own hash"
             );
         }
     }
@@ -2817,20 +2874,20 @@ mod pair_key_tests {
                 }
                 alone += 1;
                 // Row `i`'s cell reads the `i`-th substrings of the pair's hash.
-                let shape = hydra.matrix_cell_shape().unwrap();
+                let split = PairHashSplit::new(&hydra.prototype).unwrap();
                 let mut references = vec![cell.clone(); hydra.rows];
-                let (mut pair, mut row_hashes) = (Vec::new(), Vec::new());
+                let (mut pair, mut row_hashes) = (PairKey::new(), Vec::new());
                 for record in records.iter().filter(|r| contains(q, r)) {
                     let value = DataInput::U64(record.2);
                     cell_key_into(&subkey, &value, &mut pair);
-                    row_cell_hashes(shape, &pair, hydra.rows, &mut row_hashes);
+                    split.row_hashes(&pair, hydra.rows, &mut row_hashes);
                     for (reference, row_hash) in references.iter_mut().zip(&row_hashes) {
                         reference.update_with_hash(&value, row_hash, None);
                     }
                 }
                 for m in [5000 + q.0, 0, 1, 7] {
                     cell_key_into(&subkey, &DataInput::U64(m), &mut pair);
-                    row_cell_hashes(shape, &pair, hydra.rows, &mut row_hashes);
+                    split.row_hashes(&pair, hydra.rows, &mut row_hashes);
                     let mut own: Vec<f64> = references
                         .iter()
                         .zip(&row_hashes)

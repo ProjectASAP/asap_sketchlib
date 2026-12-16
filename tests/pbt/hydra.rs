@@ -148,25 +148,18 @@ fn pair_key(subkey: &str) -> Vec<u8> {
 /// Hydra row `row`'s hash of the payload pair of `subkey`, as
 /// `docs/api/api_hydra.md` documents: one 128-bit hash of the pair cut into
 /// one substring per Hydra row from the low bits up, each the cell's column
-/// bits (`⌈log2 cols⌉` per cell row) then its sign bits (one per cell row).
-/// The oracle's Count-Min (2 × 64) packs into 64 bits: columns from the
-/// low end, cell row `j`'s sign at bit `63 − j`.
+/// bits (`⌈log2 cols⌉` per cell row); a Count-Min takes no sign bits. The
+/// oracle's Count-Min (2 × 64) packs into 64 bits, columns from the low end.
 fn row_hash(subkey: &str, row: usize) -> MatrixHash {
     let (cell_rows, col_bits) = (2usize, 6usize);
     assert_eq!(
         hash_layout_for_matrix(cell_rows, 64),
         MatrixHashLayout::Packed64
     );
-    let per_row = cell_rows * (col_bits + 1);
+    let per_row = cell_rows * col_bits;
     assert!((row + 1) * per_row <= 128);
     let substring = hash128_seeded(0, &DataInput::Bytes(&pair_key(subkey))) >> (row * per_row);
-    let mut packed = 0u64;
-    for cell_row in 0..cell_rows {
-        let col = (substring >> (col_bits * cell_row)) & ((1 << col_bits) - 1);
-        let sign = (substring >> (col_bits * cell_rows + cell_row)) & 1;
-        packed |= (col as u64) << (col_bits * cell_row) | (sign as u64) << (63 - cell_row);
-    }
-    MatrixHash::Packed64(packed)
+    MatrixHash::Packed64((substring & ((1 << per_row) - 1)) as u64)
 }
 
 /// One cell's estimate of the payload pair of the subpopulation `subkey`.
