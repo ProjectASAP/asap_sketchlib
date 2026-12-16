@@ -6,7 +6,7 @@ use super::count_matrix::{
 use super::heavy_hitters::FlowData;
 use super::{
     DEFAULT_DELTA, ErrorBound, ErrorMetric, SketchAnalytics, StatisticKind, est_count_sketch,
-    floor_log2, heap_update_ops, is_positive, lg, max_row_failure,
+    floor_log2, heap_update_ops, is_positive, lg, max_row_failure, sort_ops,
 };
 use crate::common::heap::DEFAULT_HEAP_SIZE;
 use crate::sketch_framework::univmon::{UNIVMON_MAX_LAYERS, wire::check_univmon_dimensions};
@@ -173,6 +173,41 @@ fn heap_keys(heap_size: usize, data: &FlowData) -> f64 {
 /// estimate, a heap update and the candidate flag.
 fn layer_update_ops(rows: usize, heap_size: usize) -> f64 {
     3.0 * rows as f64 + est_count_sketch(rows) + heap_update_ops(heap_size) + 1.0
+}
+
+/// One update under the one-layer (terminal) layout,
+/// [`UnivMon::update_weighted_terminal`]: the bookkeeping and exactly one
+/// layer's share, where the standard update reaches `λ(L)` layers.
+pub(crate) fn one_layer_update_ops(params: &UnivMonParams) -> f64 {
+    1.0 + layer_update_ops(params.rows, params.heap_size)
+}
+
+/// Query ops under the one-layer (terminal) update: the standard readout,
+/// and for FrequencyL2 one per stratum, `L` in all; for the heap G-sums
+/// (Distinct, GSum, FrequencyEntropy) also the query-time rebuild of the
+/// sampled layers from the strata: per layer, each of its up to `min(k, D)`
+/// heap keys estimated and merged, and the merged candidates sorted.
+pub(crate) fn one_layer_query_ops(
+    statistic: StatisticKind,
+    params: &UnivMonParams,
+    data: &FlowData,
+) -> Option<f64> {
+    let base = pyramid_query_ops(
+        statistic,
+        params.heap_size,
+        params.layers,
+        |_| params.rows,
+        data,
+    )?;
+    let layers = params.layers as f64;
+    Some(match statistic {
+        StatisticKind::FrequencyL2 => layers * base,
+        StatisticKind::Distinct | StatisticKind::GSum | StatisticKind::FrequencyEntropy => {
+            let keys = heap_keys(params.heap_size, data);
+            base + layers * (keys * (2.0 + est_count_sketch(params.rows)) + sort_ops(2.0 * keys))
+        }
+        _ => base,
+    })
 }
 
 /// One layer's share of a merge: the counters, the two flags, both heaps

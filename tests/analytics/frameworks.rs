@@ -3,16 +3,16 @@
 
 use crate::support::*;
 use asap_sketchlib::analytics::{
-    CellData, EhCell, EhData, EhParams, EnsembleCell, EnsembleParams, FoldData, FoldParams,
-    HllParams, HydraCell, HydraData, HydraParams, KllParams, MatrixParams, NitroData, NitroParams,
-    StreamData, TumblingData, TumblingParams,
+    CellData, EhCell, EhData, EhParams, EnsembleCell, EnsembleParams, FlowData, FoldData,
+    FoldParams, HllParams, HydraCell, HydraData, HydraParams, KllParams, MatrixParams, NitroData,
+    NitroParams, StreamData, TumblingData, TumblingParams, UnivMonParams,
 };
 use asap_sketchlib::input::HydraCounter;
 use asap_sketchlib::{
     CountMinSketch, CountMinSketchFold, CountMinSketchFoldConfig, CountSketchWithL2Norm, DataInput,
     EhBucketSketch, EnsembleSketch, ErrorMetric, Ertl, ExponentialHistogram, FastPath,
     HashSketchEnsemble, Hydra, HyperLogLog, Kll, NitroBatch, SketchAnalytics, StatisticKind,
-    TumblingWindow, Vector2D,
+    TumblingWindow, UnivMon, Vector2D,
 };
 use rand::Rng;
 
@@ -58,6 +58,7 @@ fn hydra_params(rows: usize, cols: usize, arity: usize, cell: MatrixParams) -> H
         cols,
         arity,
         cell: HydraCell::CountMin(cell),
+        standard_update: false,
     }
 }
 
@@ -172,6 +173,41 @@ fn hydra_sizing_meets_the_target() {
     }
 }
 
+/// FrequencyL2 sized at (ε 0.2, δ 0.05): split over the one-layer update's
+/// 8 strata, the cells' δ needs more L2 rows than a 128-bit hash holds, so
+/// `params_for` sizes for the standard update and says so, and the bound at
+/// those parameters meets the target.
+#[test]
+fn hydra_l2_sizing_falls_back_to_the_standard_update() {
+    let data = HydraData {
+        arity: Some(3),
+        n: Some(100_000),
+        total_weight: Some(100_000),
+        group_l2: Some(8_000.0),
+        ..HydraData::default()
+    };
+    let (epsilon, delta) = (0.2, 0.05);
+    let p = Hydra::params_for(StatisticKind::FrequencyL2, epsilon, delta, &data).unwrap();
+    assert!(p.standard_update, "{p:?}");
+    let bound =
+        Hydra::theoretical_error(StatisticKind::FrequencyL2, &p, &data, Some(delta)).unwrap();
+    assert!(
+        bound.epsilon <= epsilon && bound.delta.is_some_and(|d| d <= delta),
+        "{bound:?}"
+    );
+    // The same parameters under the default one-layer update miss the target.
+    let one_layer = HydraParams {
+        standard_update: false,
+        ..p
+    };
+    let missed =
+        Hydra::theoretical_error(StatisticKind::FrequencyL2, &one_layer, &data, Some(delta));
+    assert!(
+        missed.is_none_or(|bound| bound.epsilon > epsilon || bound.delta.is_none_or(|d| d > delta)),
+        "{missed:?}"
+    );
+}
+
 #[test]
 fn hydra_sizing_meets_the_target_for_every_cell_kind() {
     let data = HydraData {
@@ -213,6 +249,7 @@ fn hydra_hll_distinct_has_no_bound() {
         cols: 1 << 12,
         arity: 1,
         cell: HydraCell::Hll(HllParams::default()),
+        standard_update: false,
     };
     assert_eq!(
         Hydra::theoretical_error(StatisticKind::Distinct, &p, &data, Some(0.1)),
@@ -317,6 +354,423 @@ fn hydra_ops_are_within_their_formulas() {
         });
         let merge = Hydra::theoretical_merge_ops(&p, &data).unwrap();
         assert_ops_within("merge", merge, || a.merge(&b).unwrap());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hydra over UnivMon cells: (Q, m) item frequency, top-k, memory
+// ---------------------------------------------------------------------------
+
+/// Hydra rows and columns, and the UnivMon cell, of the UnivMon-cell tests.
+const UM_GRID: (usize, usize) = (3, 64);
+const UM_CELL: UnivMonParams = UnivMonParams {
+    heap_size: 16,
+    rows: 3,
+    cols: 1024,
+    layers: 4,
+};
+
+fn univmon_hydra(arity: usize, standard: bool) -> Hydra {
+    let p = UM_CELL;
+    let prototype = HydraCounter::UnivMon(UnivMon::new(p.heap_size, p.rows, p.cols, p.layers));
+    let h = Hydra::with_schema(UM_GRID.0, UM_GRID.1, schema(arity), prototype).unwrap();
+    if standard {
+        h.with_standard_update().unwrap()
+    } else {
+        h
+    }
+}
+
+/// `standard` prices `Hydra::with_standard_update`; false, the default,
+/// the one-layer update.
+fn univmon_hydra_params(arity: usize, standard: bool) -> HydraParams {
+    HydraParams {
+        rows: UM_GRID.0,
+        cols: UM_GRID.1,
+        arity,
+        cell: HydraCell::UnivMon(UM_CELL),
+        standard_update: standard,
+    }
+}
+
+/// The update op count prices the layout the grid takes: the one-layer
+/// update touches one layer per pair, the standard update about two, and
+/// Count-Min cells have one layout.
+#[test]
+fn hydra_update_ops_price_the_update_layout() {
+    let data = HydraData::default();
+    let one_layer = Hydra::theoretical_update_ops(&univmon_hydra_params(2, false), &data);
+    let standard = Hydra::theoretical_update_ops(&univmon_hydra_params(2, true), &data);
+    assert!(one_layer < standard, "{one_layer} vs {standard}");
+    let cm = hydra_params(3, 64, 2, MatrixParams { rows: 2, cols: 32 });
+    assert_eq!(
+        Hydra::theoretical_update_ops(&cm, &data),
+        Hydra::theoretical_update_ops(
+            &HydraParams {
+                standard_update: true,
+                ..cm
+            },
+            &data
+        )
+    );
+}
+
+/// Each layout's mean counted update cost is within its own formula, and
+/// the standard layout costs more than the one-layer one: the formulas are
+/// upper bounds (a heap update is priced at its worst), so the check is
+/// each against its own, and the layouts against each other.
+#[cfg(feature = "op-count")]
+#[test]
+fn hydra_update_ops_count_the_layout_used() {
+    use asap_sketchlib::analytics::ops;
+    let arity = 2;
+    let data = HydraData::default();
+    let mean = |standard: bool| {
+        let mut h = univmon_hydra(arity, standard);
+        let mut rng = rng(115, standard as u64);
+        let updates = 500;
+        let mut total = 0;
+        for _ in 0..updates {
+            let values = flow_values(rng.random(), arity);
+            let key: Vec<&str> = values.iter().map(String::as_str).collect();
+            let value = DataInput::U64(rng.random_range(0..30));
+            let ((), counted) = ops::count(|| h.update(&key, &value, None).unwrap());
+            total += counted;
+        }
+        total as f64 / updates as f64
+    };
+    let (one_layer, standard) = (mean(false), mean(true));
+    let priced =
+        |standard| Hydra::theoretical_update_ops(&univmon_hydra_params(arity, standard), &data);
+    assert!(
+        one_layer <= priced(false),
+        "one-layer: {one_layer} vs {}",
+        priced(false)
+    );
+    assert!(
+        standard <= priced(true),
+        "standard: {standard} vs {}",
+        priced(true)
+    );
+    assert!(
+        one_layer < standard,
+        "one-layer {one_layer} should cost less than standard {standard}"
+    );
+}
+
+/// The `δ` the UnivMon-cell bounds are asked at: three Hydra rows already
+/// fail the collision term with `P_med(3, 1/4) ≈ 0.16`.
+const UM_DELTA: Option<f64> = Some(0.3);
+
+/// UnivMon cells count `(Q, m)` pairs: a value's frequency inside a
+/// subpopulation is the pair's Count Sketch estimate, within `ε·N` with
+/// probability `1 − δ`, for both update layouts. Many subpopulations share
+/// each cell, so the colliding mass is real.
+#[test]
+fn hydra_univmon_item_frequency_is_within_epsilon_n_with_probability_one_minus_delta() {
+    let arity = 1;
+    let p = univmon_hydra_params(arity, false);
+    let bound = Hydra::theoretical_error(
+        StatisticKind::ItemFrequency,
+        &p,
+        &HydraData::default(),
+        UM_DELTA,
+    )
+    .unwrap();
+    assert_eq!(bound.metric, ErrorMetric::L1);
+    let delta = bound.delta.unwrap();
+    let trials = 60;
+    for standard in [false, true] {
+        let mut failures = 0;
+        let mut worst = 0.0f64;
+        for trial in 0..trials {
+            let mut rng = rng(111, trial);
+            let mut h = univmon_hydra(arity, standard);
+            // 200 subpopulations over 64 columns, each with a Zipf head of
+            // values and a uniform tail.
+            let mut n = 0u64;
+            let mut truth = 0u64;
+            let target = trial % 200;
+            for _ in 0..4000 {
+                let group = rng.random_range(0..200u64);
+                let value = if rng.random_bool(0.5) {
+                    rng.random_range(0..4u64)
+                } else {
+                    rng.random_range(0..500u64)
+                };
+                let weight = rng.random_range(1..4u64);
+                hydra_update(&mut h, group, arity, &DataInput::U64(value), weight as i32);
+                n += weight;
+                if group == target && value == 0 {
+                    truth += weight;
+                }
+            }
+            // A planted heavy item: 300 more of value 0 in the target
+            // subpopulation, so a wrong estimate cannot hide under the
+            // loose `ε·N`.
+            hydra_update(&mut h, target, arity, &DataInput::U64(0), 300);
+            truth += 300;
+            n += 300;
+            let values = flow_values(target, arity);
+            let estimate = h
+                .query_frequency(&[Some(values[0].as_str())], &DataInput::U64(0))
+                .unwrap();
+            if (estimate - truth as f64).abs() > bound.epsilon * n as f64 {
+                failures += 1;
+            }
+            worst = worst.max((estimate - truth as f64).abs());
+        }
+        // The bound is loose (`ε·N` is near 800 here); the estimates of the
+        // planted item were exact on this seed, so a wrong reading, such as
+        // another subpopulation's count of value 0, fails here.
+        assert!(worst <= 2.0, "standard={standard}: worst error {worst}");
+        assert!(
+            failures <= allowed_failures(trials as usize, delta),
+            "standard={standard}: {failures}/{trials} beyond eps={} at delta={delta}",
+            bound.epsilon
+        );
+    }
+}
+
+/// Top-k reports each item at its ItemFrequency estimate, so its bound is
+/// ItemFrequency's union-bounded over the keys that could be reported: it
+/// needs the distinct pairs a cell holds, and grows `δ` with them.
+#[test]
+fn hydra_univmon_top_k_bound_unions_item_frequency_over_the_keys() {
+    let p = univmon_hydra_params(1, false);
+    let item = Hydra::theoretical_error(
+        StatisticKind::ItemFrequency,
+        &p,
+        &HydraData::default(),
+        UM_DELTA,
+    )
+    .unwrap();
+    assert!(
+        Hydra::theoretical_error(StatisticKind::TopK, &p, &HydraData::default(), UM_DELTA)
+            .is_none()
+    );
+    let data = |distinct| HydraData {
+        cell: CellData {
+            flow: FlowData {
+                distinct: Some(distinct),
+                ..FlowData::default()
+            },
+            ..CellData::default()
+        },
+        ..HydraData::default()
+    };
+    let few = Hydra::theoretical_error(StatisticKind::TopK, &p, &data(10), UM_DELTA).unwrap();
+    let many = Hydra::theoretical_error(StatisticKind::TopK, &p, &data(1000), UM_DELTA).unwrap();
+    assert_eq!(few.metric, ErrorMetric::L1);
+    assert!(few.epsilon >= item.epsilon && many.epsilon >= few.epsilon);
+    assert_eq!(
+        few.delta, item.delta,
+        "the same total delta, split over more keys"
+    );
+
+    // Every reported count is within the bound on a fixed-seed stream.
+    let arity = 1;
+    let mut h = univmon_hydra(arity, false);
+    let mut rng = rng(112, 0);
+    let mut exact = std::collections::HashMap::new();
+    let mut n = 0u64;
+    for _ in 0..4000 {
+        let group = rng.random_range(0..50u64);
+        let value = rng.random_range(0..20u64).min(rng.random_range(0..20u64));
+        hydra_update(&mut h, group, arity, &DataInput::U64(value), 1);
+        *exact.entry((group, value)).or_insert(0u64) += 1;
+        n += 1;
+    }
+    // A planted heavy item per subpopulation: 40 records of `100 + group`.
+    for group in 0..50u64 {
+        hydra_update(&mut h, group, arity, &DataInput::U64(100 + group), 40);
+        *exact.entry((group, 100 + group)).or_insert(0u64) += 40;
+        n += 40;
+    }
+    let mut worst = 0.0f64;
+    let bound =
+        Hydra::theoretical_error(StatisticKind::TopK, &p, &data(20 * 50), UM_DELTA).unwrap();
+    for group in 0..50u64 {
+        let values = flow_values(group, arity);
+        let reported = h.query_top_k(&[Some(values[0].as_str())], 5).unwrap();
+        assert_eq!(
+            reported.first().map(|(value, _)| value.clone()),
+            Some(asap_sketchlib::OwnedDataInput::U64(100 + group)),
+            "group {group}: the planted item first"
+        );
+        for (value, estimate) in reported {
+            let asap_sketchlib::OwnedDataInput::U64(value) = value else {
+                panic!("values go in as u64");
+            };
+            let truth = *exact.get(&(group, value)).unwrap_or(&0) as f64;
+            assert!(
+                (estimate - truth).abs() <= bound.epsilon * n as f64,
+                "group {group} item {value}: {estimate} vs {truth}"
+            );
+            worst = worst.max((estimate - truth).abs());
+        }
+    }
+    // Exact on this seed; the bound alone (`ε·N` in the thousands) could not
+    // catch a wrong count.
+    assert!(worst <= 2.0, "worst error {worst}");
+}
+
+/// With the schema's label bytes and the longest record's value bytes, the
+/// bound covers the `(Q, m)` keys UnivMon cells keep once every heap has
+/// churned through keys of the longest shape, each key sized from the
+/// schema. Without the value bytes it cannot size the keys.
+#[test]
+fn hydra_univmon_memory_covers_pair_keys() {
+    let arity = 1;
+    let p = univmon_hydra_params(arity, false);
+    // Values "xxxxxxxx-N" are 10 bytes; flow_values gives 16 hex digits.
+    let data = HydraData {
+        label_bytes: Some(label_bytes(arity)),
+        key_value_bytes: Some(16),
+        cell: CellData {
+            flow: FlowData {
+                key_bytes: Some(10),
+                ..FlowData::default()
+            },
+            ..CellData::default()
+        },
+        ..HydraData::default()
+    };
+    let bound = Hydra::theoretical_memory_bytes(&p, &data).unwrap();
+    for standard in [false, true] {
+        let mut h = univmon_hydra(arity, standard);
+        let mut rng = rng(113, standard as u64);
+        for i in 0..30_000u64 {
+            // Every group value is 16 hex digits, so every subkey has the
+            // longest shape.
+            let group = rng.random_range(1u64 << 60..u64::MAX);
+            let value = format!("xxxxxxxx-{}", i % 10);
+            hydra_update(&mut h, group, arity, &DataInput::Str(&value), 1);
+        }
+        assert!(
+            bound >= h.memory_bytes(),
+            "standard={standard}: {bound} < {}",
+            h.memory_bytes()
+        );
+    }
+    // The key is sized as `4 + (labels + values + 2a − 1) + 1 + value + 4`
+    // (the row suffix), 42 bytes here:
+    // 10 fewer value bytes take 10 bytes off every heap key of every cell
+    // and of the prototype.
+    let pyramid = |key_bytes: usize| {
+        let p = UM_CELL;
+        UnivMon::theoretical_memory_bytes(
+            p.heap_size,
+            p.rows,
+            p.cols,
+            p.layers,
+            &DataInput::Bytes(&vec![0; key_bytes]),
+        )
+    };
+    let shorter = HydraData {
+        key_value_bytes: Some(6),
+        ..data
+    };
+    assert_eq!(
+        bound - Hydra::theoretical_memory_bytes(&p, &shorter).unwrap(),
+        (UM_GRID.0 * UM_GRID.1 + 1) * (pyramid(42) - pyramid(32))
+    );
+    let without = HydraData {
+        key_value_bytes: None,
+        ..data
+    };
+    assert_eq!(Hydra::theoretical_memory_bytes(&p, &without), None);
+}
+
+#[cfg(feature = "op-count")]
+#[test]
+fn hydra_univmon_ops_are_within_their_formulas() {
+    let arity = 2;
+    let data = HydraData::default();
+    for standard in [false, true] {
+        let p = univmon_hydra_params(arity, standard);
+        let mut h = univmon_hydra(arity, standard);
+        let mut rng = rng(114, standard as u64);
+        for _ in 0..2000 {
+            hydra_update(
+                &mut h,
+                rng.random_range(0..40),
+                arity,
+                &DataInput::U64(rng.random_range(0..30)),
+                1,
+            );
+        }
+        let values = flow_values(7, arity);
+        let key: Vec<&str> = values.iter().map(String::as_str).collect();
+        assert_ops_within("update", Hydra::theoretical_update_ops(&p, &data), || {
+            h.update(&key, &DataInput::U64(3), None).unwrap()
+        });
+        let query = [Some(key[0]), None];
+        let frequency = Hydra::theoretical_query_ops(StatisticKind::ItemFrequency, &p, &data);
+        assert_ops_within("frequency", frequency.unwrap(), || {
+            h.query_frequency(&query, &DataInput::U64(3)).unwrap()
+        });
+        let top_k = Hydra::theoretical_query_ops(StatisticKind::TopK, &p, &data);
+        assert_ops_within("top-k", top_k.unwrap(), || {
+            h.query_top_k(&query, 5).unwrap()
+        });
+        // The cell G-sums, which the one-layer update reads through a
+        // query-time rebuild of its strata.
+        use asap_sketchlib::input::HydraQuery;
+        for (statistic, readout) in [
+            (StatisticKind::Distinct, HydraQuery::Cardinality),
+            (StatisticKind::FrequencyL2, HydraQuery::L2Norm),
+            (StatisticKind::FrequencyEntropy, HydraQuery::Entropy),
+        ] {
+            let ops = Hydra::theoretical_query_ops(statistic, &p, &data).unwrap();
+            assert_ops_within(&format!("{statistic:?}, standard={standard}"), ops, || {
+                h.query_key(&query, &readout).unwrap()
+            });
+        }
+    }
+}
+
+/// UnivMon's distinct-count proof covers the standard update only, so a
+/// Hydra of one-layer cells has no Distinct bound; its FrequencyL2 sums the
+/// `L` strata's estimates, each failing on its own, so its bound is weaker
+/// than the standard update's, or absent. Both query formulas price the
+/// one-layer layout's extra work.
+#[test]
+fn hydra_univmon_bounds_and_query_ops_follow_the_update_layout() {
+    let data = HydraData {
+        n: Some(100_000),
+        total_weight: Some(100_000),
+        group_distinct: Some(20_000),
+        group_l2: Some(30_000.0),
+        cell: CellData {
+            // No more keys than a 16-key heap holds, so the distinct-count
+            // bound's top layer never overflows.
+            flow: FlowData {
+                distinct: Some(16),
+                ..FlowData::default()
+            },
+            ..CellData::default()
+        },
+        ..HydraData::default()
+    };
+    let (one_layer, standard) = (
+        univmon_hydra_params(1, false),
+        univmon_hydra_params(1, true),
+    );
+    let distinct = |p| Hydra::theoretical_error(StatisticKind::Distinct, p, &data, Some(0.5));
+    assert!(distinct(&standard).is_some());
+    assert_eq!(distinct(&one_layer), None);
+    let l2 = |p| Hydra::theoretical_error(StatisticKind::FrequencyL2, p, &data, None);
+    let standard_l2 = l2(&standard).expect("standard update L2 bound");
+    if let Some(one_layer_l2) = l2(&one_layer) {
+        assert!(
+            one_layer_l2.delta > standard_l2.delta,
+            "{one_layer_l2:?} vs {standard_l2:?}"
+        );
+    }
+    for statistic in [StatisticKind::Distinct, StatisticKind::FrequencyL2] {
+        let ops = |p| Hydra::theoretical_query_ops(statistic, p, &data).unwrap();
+        assert!(ops(&one_layer) > ops(&standard), "{statistic:?}");
     }
 }
 
