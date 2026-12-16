@@ -16,13 +16,64 @@
 //! not from `N`. Theorem 2's additive `eps * G_s` term should be read against
 //! that post-fan-out mass; the `2^D` factor lives inside its `O(1/eps)` columns.
 //!
-//! Reference:
-//! - Manousis et al., VLDB 2022.
+//! # Hydra-sketch: universal-sketch cells
+//!
+//! With [`HydraCounter::UnivMon`] cells this is the paper's Hydra-sketch
+//! (§4.4): each cell is a universal sketch, `L` layers of Count Sketch, each
+//! with a top-`k` heavy-hitter heap. Following the paper's accuracy-improving
+//! heuristic (§5), a cell counts the pair `(Q_i, m_j)` rather than the metric
+//! value `m_j` alone, so the heaps keep per-subpopulation counts and two
+//! subpopulations sharing a cell stay apart:
+//!
+//! - [`Hydra::query_frequency`] estimates `m`'s frequency inside `Q` from the
+//!   `(Q, m)` counter of each row's cell, and returns the median. Row `i`'s
+//!   cell counts the pair under its own key, the pair followed by `i`
+//!   (`row_keys_into`), so the rows hash it independently and the median
+//!   also removes a collision between two pairs of one subpopulation;
+//! - [`Hydra::query_top_k`] takes the heap keys of the `r` cells that belong
+//!   to `Q` as candidates, estimates each the same way, and returns the `k`
+//!   largest;
+//! - the G-sums ([`HydraQuery::L1Norm`], `L2Norm`, `Cardinality`) are read
+//!   from the whole cell, as before. Over `(Q, m)` keys the cell's G-sum is
+//!   `G_i` plus each colliding subpopulation's own G-sum, the quantity
+//!   Theorem 2's proof bounds, so `G_i(1 − ε_US) ≤ Ĝ_i ≤ G_i(1 + ε_US) + ε·G_S`
+//!   holds as stated. [`HydraQuery::Entropy`] is read from the whole cell too,
+//!   but entropy is not a G-sum (it divides `Σ f·log f` by `L1`), so Theorem 2
+//!   gives it no bound;
+//! - [`Hydra::query_key_from_heaps`] reads the same statistics from the
+//!   queried subpopulation's heap keys alone, as the prototype does:
+//!   colliding subpopulations add nothing, but keys the heaps evicted are
+//!   lost, so it has no guarantee and can under-count.
+//!
+//! UnivMon cells take §5's one-layer update by default: each pair updates
+//! only the deepest layer it is sampled into
+//! ([`UnivMon::update_weighted_terminal`](crate::UnivMon::update_weighted_terminal)),
+//! and queries rebuild the sampled layers. While the heaps are incomplete
+//! that layout reads entropy high (one 64-key cell of a 300-value Zipf
+//! stream: 6.14 against an exact 5.71; exact with 256-key heaps), and
+//! UnivMon's distinct-count proof covers the standard update only.
+//! [`Hydra::with_standard_update`] opts into the standard update, which
+//! updates every layer the pair is sampled into. §5's single large hash per pair is
+//! the matrix hash itself, which cuts every row's column from one 64- or
+//! 128-bit hash. §5's heap-only merge is not offered: merging only the heaps
+//! leaves each cell's Count Sketch counters holding one input's data, so the
+//! L2 norm, the frequency estimates and every later update read partial
+//! counters. [`Hydra::merge`] adds the counters and rebuilds the heaps.
+//!
+//! References:
+//! - Manousis et al., "Enabling Efficient and General Subpopulation
+//!   Analytics in Multidimensional Data Streams", VLDB 2022.
 //!   <https://vldb.org/pvldb/vol15/p3249-manousis.pdf>
+//! - The paper's Spark prototype (Clear BSD License),
+//!   <https://github.com/antonis-m/HYDRA_VLDB>: the `Q + ":" + m` cell key and
+//!   the per-`Q` grouping of heap keys at query time. Its code is not copied;
+//!   the key here is length-prefixed so that any label or value round-trips.
 
-use crate::Vector2D;
 use crate::input::{HydraCounter, HydraQuery};
-use crate::{DataInput, HYDRA_SEED_INDEX, MatrixHash, hash_for_matrix_seeded};
+use crate::sketch_framework::univmon::UnivMonUpdateMode;
+use crate::{
+    DataInput, HYDRA_SEED_INDEX, MatrixHash, OwnedDataInput, Vector2D, hash_for_matrix_seeded,
+};
 
 mod wire;
 
@@ -181,6 +232,103 @@ impl KeySchema {
     }
 }
 
+/// Writes the key a universal-sketch cell counts for the value `value` of the
+/// subpopulation `subkey` (§5's `(Q_i, m_j)`): the subkey's length as a
+/// little-endian `u32`, the subkey, a tag naming the value's variant and the
+/// value's little-endian bytes. The length prefix makes `[len, subkey]` a
+/// prefix exactly the keys of that subpopulation share. `Str` and `String`
+/// share a tag, and `isize`/`usize` are widened to 64 bits, so the encoding
+/// does not depend on the platform.
+fn cell_key_into(subkey: &str, value: &DataInput, out: &mut Vec<u8>) {
+    subkey_prefix_into(subkey, out);
+    macro_rules! tagged {
+        ($tag:expr, $bytes:expr) => {{
+            out.push($tag);
+            out.extend_from_slice($bytes);
+        }};
+    }
+    match value {
+        DataInput::I8(v) => tagged!(0, &v.to_le_bytes()),
+        DataInput::I16(v) => tagged!(1, &v.to_le_bytes()),
+        DataInput::I32(v) => tagged!(2, &v.to_le_bytes()),
+        DataInput::I64(v) => tagged!(3, &v.to_le_bytes()),
+        DataInput::I128(v) => tagged!(4, &v.to_le_bytes()),
+        DataInput::Isize(v) => tagged!(5, &(*v as i64).to_le_bytes()),
+        DataInput::U8(v) => tagged!(6, &v.to_le_bytes()),
+        DataInput::U16(v) => tagged!(7, &v.to_le_bytes()),
+        DataInput::U32(v) => tagged!(8, &v.to_le_bytes()),
+        DataInput::U64(v) => tagged!(9, &v.to_le_bytes()),
+        DataInput::U128(v) => tagged!(10, &v.to_le_bytes()),
+        DataInput::Usize(v) => tagged!(11, &(*v as u64).to_le_bytes()),
+        DataInput::F32(v) => tagged!(12, &v.to_le_bytes()),
+        DataInput::F64(v) => tagged!(13, &v.to_le_bytes()),
+        DataInput::Str(v) => tagged!(14, v.as_bytes()),
+        DataInput::String(v) => tagged!(14, v.as_bytes()),
+        DataInput::Bytes(v) => tagged!(15, v),
+    }
+}
+
+/// Writes the prefix every `(Q, m)` key of the subpopulation `subkey` starts
+/// with: the subkey's length as a little-endian `u32`, then the subkey.
+fn subkey_prefix_into(subkey: &str, out: &mut Vec<u8>) {
+    out.clear();
+    out.extend_from_slice(&(subkey.len() as u32).to_le_bytes());
+    out.extend_from_slice(subkey.as_bytes());
+}
+
+/// Bytes the row suffix adds to a UnivMon cell's heap key.
+const ROW_SUFFIX_BYTES: usize = size_of::<u32>();
+
+/// Writes, for each of `rows` Hydra rows, the key that row's UnivMon cell
+/// counts for the pair `pair`: `pair` followed by the row index as a
+/// little-endian `u32`, all `rows` keys back to back, each
+/// `pair.len() + 4` bytes. The cells hash a key alike, so without the
+/// suffix two pairs of one subpopulation colliding in one row's cell would
+/// collide in all of them, and the median over rows could not remove it.
+fn row_keys_into(pair: &[u8], rows: usize, out: &mut Vec<u8>) {
+    out.clear();
+    for row in 0..rows {
+        out.extend_from_slice(pair);
+        out.extend_from_slice(&(row as u32).to_le_bytes());
+    }
+}
+
+/// Row `row`'s key among those [`row_keys_into`] wrote.
+fn row_key(row_keys: &[u8], rows: usize, row: usize) -> &[u8] {
+    let len = row_keys.len() / rows;
+    &row_keys[row * len..(row + 1) * len]
+}
+
+/// The value [`cell_key_into`] wrote after a subkey prefix: `tagged` is the
+/// tag and bytes. `None` for bytes it cannot have written.
+fn cell_key_value(tagged: &[u8]) -> Option<OwnedDataInput> {
+    let (&tag, bytes) = tagged.split_first()?;
+    macro_rules! read {
+        ($variant:ident, $ty:ty) => {
+            OwnedDataInput::$variant(<$ty>::from_le_bytes(bytes.try_into().ok()?))
+        };
+    }
+    Some(match tag {
+        0 => read!(I8, i8),
+        1 => read!(I16, i16),
+        2 => read!(I32, i32),
+        3 => read!(I64, i64),
+        4 => read!(I128, i128),
+        5 => OwnedDataInput::Isize(i64::from_le_bytes(bytes.try_into().ok()?) as isize),
+        6 => read!(U8, u8),
+        7 => read!(U16, u16),
+        8 => read!(U32, u32),
+        9 => read!(U64, u64),
+        10 => read!(U128, u128),
+        11 => OwnedDataInput::Usize(u64::from_le_bytes(bytes.try_into().ok()?) as usize),
+        12 => read!(F32, f32),
+        13 => read!(F64, f64),
+        14 => OwnedDataInput::String(String::from_utf8(bytes.to_vec()).ok()?),
+        15 => OwnedDataInput::Bytes(bytes.to_vec()),
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Debug)]
 /// Sketch grid for subpopulation queries.
 pub struct Hydra {
@@ -195,6 +343,10 @@ pub struct Hydra {
     /// Key columns. Private because changing it would invalidate every subkey
     /// already hashed into the grid.
     schema: KeySchema,
+    /// Whether UnivMon cells take §5's one-layer update, the default for
+    /// them; false for other counters. Fixed once cells hold data, since a
+    /// cell cannot mix the two layouts.
+    one_layer_update: bool,
 }
 
 impl Hydra {
@@ -214,15 +366,40 @@ impl Hydra {
     {
         let labels: Vec<String> = schema.into_iter().map(Into::into).collect();
         let schema = KeySchema::try_from(labels)?;
+        let one_layer_update = matches!(prototype, HydraCounter::UnivMon(_));
         let mut h = Hydra {
             rows,
             cols,
             cells: Vector2D::unfilled(rows, cols),
             prototype: prototype.clone(),
             schema,
+            one_layer_update,
         };
         h.cells.fill(prototype);
         Ok(h)
+    }
+
+    /// Makes UnivMon cells take the standard update instead of the default
+    /// one-layer update: each `(Q, m)` pair updates every layer it is
+    /// sampled into, two Count Sketches and heaps per cell on average
+    /// instead of one. UnivMon's distinct-count bound and unbiased entropy
+    /// under incomplete heaps hold for this layout. `Err` for any other cell
+    /// counter, and for a grid whose cells already hold data: a cell cannot
+    /// change layout.
+    pub fn with_standard_update(mut self) -> Result<Self, String> {
+        if !matches!(self.prototype, HydraCounter::UnivMon(_)) {
+            return Err(format!(
+                "Hydra standard update needs UnivMon cells, not {}",
+                self.prototype
+            ));
+        }
+        if self.cells.as_slice().iter().any(|cell| {
+            matches!(cell, HydraCounter::UnivMon(u) if u.update_mode() != UnivMonUpdateMode::Unset)
+        }) {
+            return Err("Hydra update layout is chosen on an empty grid; its cells hold data".to_string());
+        }
+        self.one_layer_update = false;
+        Ok(self)
     }
 
     /// Key-column labels, in declaration order.
@@ -234,7 +411,8 @@ impl Hydra {
     ///
     /// `key` supplies one value per schema column, positionally. The row fans
     /// out into all `2^D - 1` non-empty subpopulations it belongs to, each
-    /// hashed with its column labels attached.
+    /// hashed with its column labels attached. UnivMon cells count the
+    /// `(subpopulation, value)` pair; other cells count `value`.
     pub fn update(
         &mut self,
         key: &[&str],
@@ -245,6 +423,16 @@ impl Hydra {
 
         // Reuse a single buffer to minimize allocations
         let mut buffer = String::with_capacity(self.schema.encoded_capacity(key));
+        let keyed_by_pair = matches!(self.prototype, HydraCounter::UnivMon(_));
+        let mut cell_key = Vec::new();
+        let mut row_keys = Vec::new();
+        let one_layer = self.one_layer_update;
+        let update = |cell: &mut HydraCounter, input: &DataInput| match cell {
+            HydraCounter::UnivMon(u) if one_layer => {
+                u.update_weighted_terminal(input, i64::from(count.unwrap_or(1)))
+            }
+            cell => cell.update(input, count),
+        };
 
         for mask in 1u32..(1u32 << key.len()) {
             self.schema.encode_subkey_into(key, mask, &mut buffer);
@@ -257,8 +445,21 @@ impl Hydra {
                 self.cols,
                 &DataInput::Str(&buffer),
             );
-            self.cells
-                .fast_insert(|a, b, _| a.update(b, count), value, &hash);
+            if keyed_by_pair {
+                cell_key_into(&buffer, value, &mut cell_key);
+                row_keys_into(&cell_key, self.rows, &mut row_keys);
+                let rows = self.rows;
+                self.cells.fast_insert(
+                    |cell, row_keys, row| {
+                        update(cell, &DataInput::Bytes(row_key(row_keys, rows, row)))
+                    },
+                    row_keys.as_slice(),
+                    &hash,
+                );
+            } else {
+                self.cells
+                    .fast_insert(|cell, input, _| update(cell, input), value, &hash);
+            }
         }
         Ok(())
     }
@@ -280,6 +481,9 @@ impl Hydra {
                 self.schema.labels(),
                 other.schema.labels()
             ));
+        }
+        if self.one_layer_update != other.one_layer_update {
+            return Err("Hydra one-layer and standard UnivMon cells cannot merge".to_string());
         }
         let self_cells = self.cells.as_mut_slice();
         let other_cells = other.cells.as_slice();
@@ -304,12 +508,16 @@ impl Hydra {
     /// # Returns
     /// The estimated statistic (median of r row estimates)
     pub fn query_key(&self, key: &[Option<&str>], query: &HydraQuery) -> Result<f64, String> {
-        let (mask, values) = self.schema.resolve_query(key)?;
+        let (subkey, hashed_val) = self.subkey_hash(key)?;
         // Probe the pristine template so an incompatible counter/query pair is a
         // clean error rather than a panic once per row inside the median closure.
         self.prototype.query(query)?;
 
-        let hashed_val = self.subkey_hash(&values, mask);
+        if let (HydraCounter::UnivMon(_), HydraQuery::Frequency(value)) = (&self.prototype, query) {
+            let mut cell_key = Vec::new();
+            cell_key_into(&subkey, value, &mut cell_key);
+            return Ok(self.pair_frequency(&hashed_val, &cell_key, &mut Vec::new()));
+        }
         Ok(self
             .cells
             .fast_query_median_with_key(&hashed_val, query, |counter, q, _, _| {
@@ -317,29 +525,162 @@ impl Hydra {
             }))
     }
 
+    /// `L1Norm`, `L2Norm`, `Cardinality` or `Entropy` of a subpopulation read
+    /// from its own heap keys, `key` as for [`query_key`](Hydra::query_key),
+    /// UnivMon cells only, median over rows.
+    ///
+    /// Each cell runs UnivMon's recurrence on the heap keys of that
+    /// subpopulation alone, so colliding subpopulations add nothing.
+    /// **No guarantee:** the heaps
+    /// are shared by every subpopulation of the cell, and the keys they
+    /// evicted are missing, so the estimate can under-count. For a bound
+    /// use [`query_key`](Hydra::query_key), the whole-cell G-sum of Theorem 2.
+    pub fn query_key_from_heaps(
+        &self,
+        key: &[Option<&str>],
+        query: &HydraQuery,
+    ) -> Result<f64, String> {
+        if !matches!(self.prototype, HydraCounter::UnivMon(_)) {
+            return Err(format!(
+                "Hydra heap G-sums need UnivMon cells, not {}",
+                self.prototype
+            ));
+        }
+        if !matches!(
+            query,
+            HydraQuery::L1Norm | HydraQuery::L2Norm | HydraQuery::Cardinality | HydraQuery::Entropy
+        ) {
+            return Err(format!("Hydra heap G-sums do not answer {query}"));
+        }
+        let (subkey, hashed_val) = self.subkey_hash(key)?;
+        let mut prefix = Vec::new();
+        subkey_prefix_into(&subkey, &mut prefix);
+        let own = |key: &OwnedDataInput| matches!(key, OwnedDataInput::Bytes(b) if b.starts_with(&prefix));
+        Ok(self
+            .cells
+            .fast_query_median_with_key(&hashed_val, query, |counter, q, _, _| {
+                let HydraCounter::UnivMon(cell) = counter else {
+                    return 0.0;
+                };
+                let g_sum =
+                    |g: &dyn Fn(f64) -> f64, every| cell.estimate_g_sum_of_keys(g, every, own);
+                match q {
+                    HydraQuery::L1Norm => g_sum(&|f| f, false),
+                    HydraQuery::L2Norm => g_sum(&|f| f * f, false).max(0.0).sqrt(),
+                    HydraQuery::Cardinality => g_sum(&|_| 1.0, true),
+                    _ => {
+                        let l1 = g_sum(&|f| f, false);
+                        if l1 <= 0.0 {
+                            return 0.0;
+                        }
+                        let f_log_f = g_sum(&|f| if f > 0.0 { f * f.log2() } else { 0.0 }, false);
+                        l1.log2() - f_log_f / l1
+                    }
+                }
+            }))
+    }
+
+    /// The `k` most frequent values of a subpopulation, `key` as for
+    /// [`query_key`](Hydra::query_key), with their estimated frequencies,
+    /// largest first. UnivMon cells only.
+    ///
+    /// The candidates are the keys of that subpopulation in any layer's
+    /// heap of any of its `r` cells; each is estimated as
+    /// [`query_frequency`](Hydra::query_frequency) does, the median over rows
+    /// of its `(Q, m)` counter. Candidates estimated at zero or below are
+    /// dropped, so fewer than `k` may return. Ties break on the encoded key,
+    /// so the order is deterministic.
+    pub fn query_top_k(
+        &self,
+        key: &[Option<&str>],
+        k: usize,
+    ) -> Result<Vec<(OwnedDataInput, f64)>, String> {
+        if !matches!(self.prototype, HydraCounter::UnivMon(_)) {
+            return Err(format!(
+                "Hydra top-k needs UnivMon cells, not {}",
+                self.prototype
+            ));
+        }
+        let (subkey, hashed_val) = self.subkey_hash(key)?;
+        let mut prefix = Vec::new();
+        subkey_prefix_into(&subkey, &mut prefix);
+
+        let mut candidates = std::collections::HashSet::new();
+        for row in 0..self.rows {
+            let col = self.cells.col_for_row(&hashed_val, row);
+            let HydraCounter::UnivMon(cell) = &self.cells[row][col] else {
+                continue;
+            };
+            for heap in cell.layer_heaps.iter() {
+                for entry in heap.heap() {
+                    if let OwnedDataInput::Bytes(bytes) = &entry.key
+                        && bytes.starts_with(&prefix)
+                        && bytes.len() > prefix.len() + ROW_SUFFIX_BYTES
+                    {
+                        candidates.insert(&bytes[..bytes.len() - ROW_SUFFIX_BYTES]);
+                    }
+                }
+            }
+        }
+
+        let mut row_keys = Vec::new();
+        let mut estimated: Vec<(&[u8], f64)> = candidates
+            .into_iter()
+            .map(|pair| (pair, self.pair_frequency(&hashed_val, pair, &mut row_keys)))
+            .filter(|&(_, estimate)| estimate > 0.0)
+            .collect();
+        estimated.sort_unstable_by(|l, r| r.1.total_cmp(&l.1).then_with(|| l.0.cmp(r.0)));
+        estimated.truncate(k);
+        estimated
+            .into_iter()
+            .map(|(bytes, estimate)| {
+                cell_key_value(&bytes[prefix.len()..])
+                    .map(|value| (value, estimate))
+                    .ok_or_else(|| "Hydra cell holds a malformed (Q, m) key".to_string())
+            })
+            .collect()
+    }
+
     /// Estimated total mass of a subpopulation (`count by (g)`), `key` as for
     /// [`query_key`](Hydra::query_key): the row minimum of the subkey's cell
     /// [`HydraCounter::total_mass`]. Count-Min and KLL only; see `docs/api/api_hydra.md`.
     pub fn query_group_total(&self, key: &[Option<&str>]) -> Result<f64, String> {
-        let (mask, values) = self.schema.resolve_query(key)?;
+        let (_, hashed_val) = self.subkey_hash(key)?;
         self.prototype.total_mass()?;
 
-        let hashed_val = self.subkey_hash(&values, mask);
         Ok(self.cells.fast_query_min(&hashed_val, |counter, _, _| {
             counter.total_mass().unwrap_or(0.0)
         }))
     }
 
-    /// Grid hash of the subpopulation `{ labels[i] = values[i] : bit i of mask }`.
-    fn subkey_hash(&self, values: &[&str], mask: u32) -> MatrixHash {
-        let mut buffer = String::with_capacity(self.schema.encoded_capacity(values));
-        self.schema.encode_subkey_into(values, mask, &mut buffer);
-        hash_for_matrix_seeded(
+    /// The median over rows of each row's UnivMon estimate of its own key
+    /// for `pair` ([`row_keys_into`]); `row_keys` is scratch.
+    fn pair_frequency(&self, hashed_val: &MatrixHash, pair: &[u8], row_keys: &mut Vec<u8>) -> f64 {
+        row_keys_into(pair, self.rows, row_keys);
+        let rows = self.rows;
+        self.cells
+            .fast_query_median_with_key(hashed_val, row_keys, |counter, row_keys, row, _| {
+                match counter {
+                    HydraCounter::UnivMon(cell) => {
+                        cell.estimate_frequency(&DataInput::Bytes(row_key(row_keys, rows, row)))
+                    }
+                    _ => 0.0,
+                }
+            })
+    }
+
+    /// The encoded subkey of a positional query key and its grid hash.
+    fn subkey_hash(&self, key: &[Option<&str>]) -> Result<(String, MatrixHash), String> {
+        let (mask, values) = self.schema.resolve_query(key)?;
+        let mut buffer = String::with_capacity(self.schema.encoded_capacity(&values));
+        self.schema.encode_subkey_into(&values, mask, &mut buffer);
+        let hash = hash_for_matrix_seeded(
             HYDRA_SEED_INDEX,
             self.rows,
             self.cols,
             &DataInput::Str(&buffer),
-        )
+        );
+        Ok((buffer, hash))
     }
 
     /// Bytes this Hydra holds: the struct, its cells
@@ -1113,11 +1454,9 @@ mod tests {
         let (h, exact, _) = narrow_weighted_grid();
         let mut median_above_min = 0usize;
         for (group, total) in &exact {
-            let (mask, values) = h
-                .schema
-                .resolve_query(&[group.0.as_deref(), group.1.as_deref()])
+            let (_, hash) = h
+                .subkey_hash(&[group.0.as_deref(), group.1.as_deref()])
                 .expect("well-formed");
-            let hash = h.subkey_hash(&values, mask);
             let mass = |c: &HydraCounter, _: usize, _: &MatrixHash| {
                 c.total_mass().expect("Count-Min cell")
             };
@@ -1380,5 +1719,694 @@ mod tests {
 
         let cardinality = counter.query(&HydraQuery::Cardinality);
         assert!(cardinality.is_err());
+    }
+}
+
+/// Universal-sketch cells (the Hydra-sketch of the paper): `(Q, m)` keying,
+/// per-subpopulation item frequency and top-k, G-sums, merge and the one-layer
+/// update. Deterministic: fixed seeds, no wall-clock assertions.
+#[cfg(test)]
+mod univmon_cell_tests {
+    use super::*;
+    use crate::UnivMon;
+    use crate::common::OwnedDataInput;
+    use crate::test_utils::sample_zipf_u64;
+    use std::collections::HashMap;
+
+    /// Theorem 2, `G_i(1 − ε_US) ≤ Ĝ_i ≤ G_i(1 + ε_US) + ε·G_S`, at these
+    /// constants. `G_S` is the G-sum over every subpopulation of the stream,
+    /// the mass the cells see after the fan-out.
+    const EPS_US: f64 = 0.1;
+    const EPS: f64 = 0.01;
+    /// UnivMon's distinct count with 64-key heaps has a standard error near
+    /// `sqrt(1.35 / 64) ≈ 0.15` (`docs/api/api_univmon.md`), so its `ε_US`
+    /// is wider.
+    const EPS_US_DISTINCT: f64 = 0.3;
+
+    const SCHEMA: [&str; 2] = ["a", "b"];
+    const A_VALUES: u64 = 4;
+    const B_VALUES: u64 = 4;
+
+    fn univmon_hydra(cols: usize, one_layer: bool) -> Hydra {
+        let cell = HydraCounter::UnivMon(UnivMon::new(64, 3, 512, 8));
+        let hydra = Hydra::with_schema(3, cols, SCHEMA, cell).expect("valid schema");
+        if one_layer {
+            hydra
+        } else {
+            hydra.with_standard_update().expect("UnivMon cells")
+        }
+    }
+
+    /// One record: `(a, b, m)`.
+    type Record = (u64, u64, u64);
+
+    /// Zipf(1.1) background over 300 values, plus planted heavy items: item
+    /// `5000 + a` gets 400 extra records in `{a}` (spread over `b`), and item
+    /// `6000 + 4a + b` gets 150 extra records in `{a, b}`.
+    fn stream() -> Vec<Record> {
+        let background = sample_zipf_u64(300, 1.1, 12_000, 0x5eed);
+        let mut records: Vec<Record> = background
+            .iter()
+            .enumerate()
+            .map(|(i, &m)| {
+                let i = i as u64;
+                (i % A_VALUES, (i / A_VALUES) % B_VALUES, m)
+            })
+            .collect();
+        for a in 0..A_VALUES {
+            for i in 0..400 {
+                records.push((a, i % B_VALUES, 5000 + a));
+            }
+            for b in 0..B_VALUES {
+                for _ in 0..150 {
+                    records.push((a, b, 6000 + 4 * a + b));
+                }
+            }
+        }
+        records
+    }
+
+    fn feed(hydra: &mut Hydra, records: &[Record]) {
+        for &(a, b, m) in records {
+            let (a, b) = (a.to_string(), b.to_string());
+            hydra
+                .update(&[&a, &b], &DataInput::U64(m), None)
+                .expect("schema arity");
+        }
+    }
+
+    /// A subpopulation: `a` always constrained, `b` optionally.
+    type Subpopulation = (u64, Option<u64>);
+
+    fn subpopulations() -> Vec<Subpopulation> {
+        let mut all = Vec::new();
+        for a in 0..A_VALUES {
+            all.push((a, None));
+            for b in 0..B_VALUES {
+                all.push((a, Some(b)));
+            }
+        }
+        all
+    }
+
+    fn contains(q: Subpopulation, record: &Record) -> bool {
+        record.0 == q.0 && q.1.is_none_or(|b| record.1 == b)
+    }
+
+    /// Exact item frequencies of one subpopulation.
+    fn exact_frequencies(records: &[Record], q: Subpopulation) -> HashMap<u64, u64> {
+        let mut freq = HashMap::new();
+        for record in records.iter().filter(|r| contains(q, r)) {
+            *freq.entry(record.2).or_insert(0) += 1;
+        }
+        freq
+    }
+
+    /// Every subpopulation one record fans out into, `{a}`, `{b}` and
+    /// `{a, b}`, each with its exact item frequencies: the stream `S` of
+    /// Theorem 2.
+    fn every_subpopulation_frequencies(records: &[Record]) -> Vec<HashMap<u64, u64>> {
+        let mut groups: HashMap<(Option<u64>, Option<u64>), HashMap<u64, u64>> = HashMap::new();
+        for &(a, b, m) in records {
+            for q in [(Some(a), None), (None, Some(b)), (Some(a), Some(b))] {
+                *groups.entry(q).or_default().entry(m).or_insert(0) += 1;
+            }
+        }
+        groups.into_values().collect()
+    }
+
+    fn g_sum(freq: &HashMap<u64, u64>, g: impl Fn(f64) -> f64) -> f64 {
+        freq.values().map(|&f| g(f as f64)).sum()
+    }
+
+    fn key_of(q: Subpopulation) -> (String, Option<String>) {
+        (q.0.to_string(), q.1.map(|b| b.to_string()))
+    }
+
+    fn query_of(key: &(String, Option<String>)) -> [Option<&str>; 2] {
+        [Some(key.0.as_str()), key.1.as_deref()]
+    }
+
+    fn assert_theorem_2(estimate: f64, exact: f64, stream: f64, eps_us: f64, what: &str) {
+        let low = exact * (1.0 - eps_us);
+        let high = exact * (1.0 + eps_us) + EPS * stream;
+        assert!(
+            (low..=high).contains(&estimate),
+            "{what}: estimate {estimate} outside [{low}, {high}] (exact {exact})"
+        );
+    }
+
+    fn top_k(hydra: &Hydra, q: Subpopulation, k: usize) -> Vec<(OwnedDataInput, f64)> {
+        let key = key_of(q);
+        hydra
+            .query_top_k(&query_of(&key), k)
+            .expect("UnivMon cells answer top-k")
+    }
+
+    /// Per-subpopulation top-k on a Zipf stream with planted heavy items:
+    /// the planted items are found, the true top 5 is recalled, and every
+    /// returned count meets Theorem 2 with `g(f) = f` on that item.
+    fn check_top_k(one_layer: bool) {
+        let records = stream();
+        let mut hydra = univmon_hydra(64, one_layer);
+        feed(&mut hydra, &records);
+        let stream_mass = 3.0 * records.len() as f64;
+
+        for q in subpopulations() {
+            let exact = exact_frequencies(&records, q);
+            let mut truth: Vec<(u64, u64)> = exact.iter().map(|(&m, &f)| (m, f)).collect();
+            truth.sort_unstable_by(|l, r| r.1.cmp(&l.1).then(l.0.cmp(&r.0)));
+
+            let found = top_k(&hydra, q, 5);
+            assert_eq!(found.len(), 5, "{q:?}: asked for 5 items");
+            let items: Vec<u64> = found
+                .iter()
+                .map(|(key, _)| match key {
+                    OwnedDataInput::U64(m) => *m,
+                    other => panic!("{q:?}: value came back as {other:?}"),
+                })
+                .collect();
+
+            let planted = match q.1 {
+                None => 5000 + q.0,
+                Some(b) => 6000 + 4 * q.0 + b,
+            };
+            assert!(
+                items.contains(&planted),
+                "{q:?}: planted {planted} missing from {items:?}"
+            );
+            let recalled = truth[..5].iter().filter(|(m, _)| items.contains(m)).count();
+            assert!(
+                recalled >= 4,
+                "{q:?}: recalled {recalled}/5 of {truth:?}, got {items:?}"
+            );
+
+            for (m, (_, estimate)) in items.iter().zip(&found) {
+                let f = *exact.get(m).unwrap_or(&0) as f64;
+                assert_theorem_2(
+                    *estimate,
+                    f,
+                    stream_mass,
+                    EPS_US,
+                    &format!("{q:?} item {m}"),
+                );
+            }
+            assert!(
+                found.windows(2).all(|w| w[0].1 >= w[1].1),
+                "{q:?}: top-k not sorted by count: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_k_per_subpopulation_finds_planted_heavy_items() {
+        check_top_k(false);
+    }
+
+    #[test]
+    fn top_k_per_subpopulation_with_one_layer_update() {
+        check_top_k(true);
+    }
+
+    /// A light pair that collides with a heavy pair in one row's UnivMon
+    /// cell must not collide in the other rows too, or the median over rows
+    /// cannot remove it, from `query_frequency` or from `query_top_k`. With
+    /// 1×16 Count Sketches in 2 layers a light item lands on the heavy one's
+    /// counter with probability about 1/32 per row; three rows read it
+    /// inflated only when two of them collide. Hashed alike in every row,
+    /// three rows would read exactly as often inflated as one.
+    #[test]
+    fn univmon_rows_do_not_repeat_a_pair_collision() {
+        for standard in [false, true] {
+            let inflated = |rows: usize| {
+                let (mut frequency, mut top_k) = (0, 0);
+                for m in 1..=600u64 {
+                    let cell = HydraCounter::UnivMon(UnivMon::new(4, 1, 16, 2));
+                    let mut hydra = Hydra::with_schema(rows, 1, ["g"], cell).unwrap();
+                    if standard {
+                        hydra = hydra.with_standard_update().unwrap();
+                    }
+                    hydra.update(&["x"], &DataInput::U64(0), Some(100)).unwrap();
+                    hydra.update(&["x"], &DataInput::U64(m), None).unwrap();
+                    if hydra
+                        .query_frequency(&[Some("x")], &DataInput::U64(m))
+                        .unwrap()
+                        != 1.0
+                    {
+                        frequency += 1;
+                    }
+                    let reported = hydra.query_top_k(&[Some("x")], 2).unwrap();
+                    if !reported.contains(&(OwnedDataInput::U64(m), 1.0)) {
+                        top_k += 1;
+                    }
+                }
+                (frequency, top_k)
+            };
+            let (one, three) = (inflated(1), inflated(3));
+            assert!(one.0 > 0, "standard={standard}: no light item collided");
+            assert!(
+                3 * three.0 < one.0 && 3 * three.1 < one.1,
+                "standard={standard}: inflated (frequency, top-k) {three:?}/600 over 3 rows, {one:?}/600 over 1 row"
+            );
+        }
+    }
+
+    /// With one column every subpopulation shares every cell. Keyed by
+    /// `(Q, m)` the cells still tell `{g = x}` from `{g = y}`; keyed by `m`
+    /// alone both would read the same cell contents and answer identically.
+    #[test]
+    fn colliding_subpopulations_keep_their_own_heavy_hitters() {
+        for one_layer in [false, true] {
+            let cell = HydraCounter::UnivMon(UnivMon::new(16, 3, 512, 4));
+            let mut hydra = Hydra::with_schema(3, 1, ["g"], cell).expect("valid schema");
+            if !one_layer {
+                hydra = hydra.with_standard_update().expect("UnivMon cells");
+            }
+            let mut add = |g: &str, m: u64, times: usize| {
+                for _ in 0..times {
+                    hydra.update(&[g], &DataInput::U64(m), None).unwrap();
+                }
+            };
+            add("x", 1, 100);
+            add("y", 2, 100);
+            add("x", 3, 5);
+            add("y", 3, 7);
+
+            let x = hydra.query_top_k(&[Some("x")], 1).unwrap();
+            let y = hydra.query_top_k(&[Some("y")], 1).unwrap();
+            assert_eq!(
+                x,
+                vec![(OwnedDataInput::U64(1), 100.0)],
+                "one_layer={one_layer}"
+            );
+            assert_eq!(
+                y,
+                vec![(OwnedDataInput::U64(2), 100.0)],
+                "one_layer={one_layer}"
+            );
+
+            let freq = |g: &str, m: u64| {
+                hydra
+                    .query_frequency(&[Some(g)], &DataInput::U64(m))
+                    .unwrap()
+            };
+            assert_eq!(freq("x", 2), 0.0, "item 2 never occurs in x");
+            assert_eq!(freq("y", 1), 0.0, "item 1 never occurs in y");
+            assert_eq!(freq("x", 3), 5.0);
+            assert_eq!(freq("y", 3), 7.0);
+            // A subpopulation nobody wrote still maps onto the shared cell.
+            assert!(hydra.query_top_k(&[Some("z")], 3).unwrap().is_empty());
+        }
+    }
+
+    /// L1, L2, distinct count and entropy per subpopulation still meet
+    /// Theorem 2 once the cells are keyed by `(Q, m)`: the cell's G-sum is
+    /// `G_i` plus the colliding subpopulations' own G-sums, which is exactly
+    /// the noise term `N_j` of the proof.
+    fn check_g_sums(one_layer: bool) {
+        let records = stream();
+        let mut hydra = univmon_hydra(256, one_layer);
+        feed(&mut hydra, &records);
+        let everything = every_subpopulation_frequencies(&records);
+        let stream_g = |g: &dyn Fn(f64) -> f64| everything.iter().map(|f| g_sum(f, g)).sum::<f64>();
+        let (l1_s, f2_s, f0_s) = (stream_g(&|f| f), stream_g(&|f| f * f), stream_g(&|_| 1.0));
+
+        for q in subpopulations() {
+            let exact = exact_frequencies(&records, q);
+            let key = key_of(q);
+            let query = |what: HydraQuery| hydra.query_key(&query_of(&key), &what).unwrap();
+            let what = |stat: &str| format!("{stat} of {q:?}, one_layer={one_layer}");
+
+            let l1 = g_sum(&exact, |f| f);
+            assert_theorem_2(query(HydraQuery::L1Norm), l1, l1_s, 0.0, &what("L1"));
+            let l2 = query(HydraQuery::L2Norm);
+            assert_theorem_2(l2 * l2, g_sum(&exact, |f| f * f), f2_s, EPS_US, &what("F2"));
+            let f0 = g_sum(&exact, |_| 1.0);
+            let distinct = query(HydraQuery::Cardinality);
+            assert_theorem_2(distinct, f0, f0_s, EPS_US_DISTINCT, &what("distinct"));
+
+            // Entropy is not a G-sum, so Theorem 2 does not state it; with
+            // `w = 256` columns over 40 subpopulations the median row is
+            // collision free, and the estimate is the subpopulation's own.
+            // UnivMon's terminal layout (the one-layer update) reads entropy
+            // high while its heaps are incomplete, about 7% for one 64-key
+            // cell of this stream, hence the wider tolerance there.
+            let tolerance = if one_layer { 0.25 } else { EPS_US };
+            let entropy = l1.log2() - g_sum(&exact, |f| f * f.log2()) / l1;
+            let estimate = query(HydraQuery::Entropy);
+            assert!(
+                (estimate - entropy).abs() <= tolerance * entropy,
+                "{}: {estimate} vs {entropy}",
+                what("entropy")
+            );
+        }
+    }
+
+    #[test]
+    fn g_sums_per_subpopulation_meet_theorem_2() {
+        check_g_sums(false);
+    }
+
+    #[test]
+    fn g_sums_per_subpopulation_meet_theorem_2_with_one_layer_update() {
+        check_g_sums(true);
+    }
+
+    /// Two Hydras over the halves of a stream, merged, answer like one built
+    /// over the whole: counters add exactly, so item frequencies, L1 and L2
+    /// are equal, and the rebuilt heaps return the same top-k.
+    fn check_merge(one_layer: bool) {
+        let records = stream();
+        let half = |parity: usize| -> Vec<Record> {
+            records.iter().skip(parity).step_by(2).copied().collect()
+        };
+        let (left, right) = (half(0), half(1));
+
+        let mut merged = univmon_hydra(64, one_layer);
+        feed(&mut merged, &left);
+        let mut other = univmon_hydra(64, one_layer);
+        feed(&mut other, &right);
+        merged.merge(&other).expect("same shape");
+        let mut whole = univmon_hydra(64, one_layer);
+        feed(&mut whole, &records);
+
+        for q in subpopulations() {
+            let key = key_of(q);
+            let query = query_of(&key);
+            let both = |what: &HydraQuery| {
+                (
+                    merged.query_key(&query, what).unwrap(),
+                    whole.query_key(&query, what).unwrap(),
+                )
+            };
+            let (l1_merged, l1_whole) = both(&HydraQuery::L1Norm);
+            assert_eq!(l1_merged, l1_whole, "{q:?} L1");
+            let (l2_merged, l2_whole) = both(&HydraQuery::L2Norm);
+            assert!((l2_merged - l2_whole).abs() <= 1e-9 * l2_whole, "{q:?} L2");
+            let (d_merged, d_whole) = both(&HydraQuery::Cardinality);
+            assert!(
+                (d_merged - d_whole).abs() <= EPS_US_DISTINCT * d_whole,
+                "{q:?} distinct {d_merged} vs {d_whole}"
+            );
+            assert_eq!(
+                top_k(&merged, q, 5),
+                top_k(&whole, q, 5),
+                "{q:?} top-k, one_layer={one_layer}"
+            );
+            for m in [5000 + q.0, 7, 0] {
+                let (f_merged, f_whole) = both(&HydraQuery::Frequency(DataInput::U64(m)));
+                assert_eq!(f_merged, f_whole, "{q:?} frequency of {m}");
+            }
+        }
+    }
+
+    #[test]
+    fn merge_answers_as_one_hydra_over_the_union() {
+        check_merge(false);
+    }
+
+    #[test]
+    fn merge_answers_as_one_hydra_over_the_union_with_one_layer_update() {
+        check_merge(true);
+    }
+
+    #[test]
+    fn merge_refuses_mixed_update_layouts() {
+        let mut standard = univmon_hydra(8, false);
+        let one_layer = univmon_hydra(8, true);
+        assert!(standard.merge(&one_layer).is_err());
+    }
+
+    #[test]
+    fn standard_update_needs_univmon_cells() {
+        let cell = HydraCounter::CountMinSketch(Default::default());
+        let hydra = Hydra::with_schema(3, 8, ["g"], cell).unwrap();
+        assert!(hydra.with_standard_update().is_err());
+    }
+
+    /// UnivMon cells take the one-layer update unless asked otherwise.
+    #[test]
+    fn univmon_cells_default_to_the_one_layer_update() {
+        let cell = HydraCounter::UnivMon(UnivMon::new(16, 3, 256, 4));
+        let mut default = Hydra::with_schema(3, 8, ["g"], cell.clone()).unwrap();
+        let mut standard = Hydra::with_schema(3, 8, ["g"], cell)
+            .unwrap()
+            .with_standard_update()
+            .unwrap();
+        for hydra in [&mut default, &mut standard] {
+            hydra.update(&["x"], &DataInput::U64(1), None).unwrap();
+        }
+        let terminal = |hydra: &Hydra| {
+            hydra
+                .cells
+                .as_slice()
+                .iter()
+                .any(|cell| matches!(cell, HydraCounter::UnivMon(u) if u.update_mode() == UnivMonUpdateMode::Terminal))
+        };
+        assert!(terminal(&default));
+        assert!(!terminal(&standard));
+        assert!(default.merge(&standard).is_err());
+    }
+
+    #[test]
+    fn top_k_needs_univmon_cells() {
+        let cell = HydraCounter::CountMinSketch(Default::default());
+        let hydra = Hydra::with_schema(3, 8, ["g"], cell).unwrap();
+        assert!(hydra.query_top_k(&[Some("x")], 3).is_err());
+    }
+
+    /// A subpopulation whose cells hold no other subpopulation answers
+    /// exactly as the median of standalone UnivMons, one per row, each fed
+    /// that subpopulation's own `(Q, m)` pairs keyed for its row, one layer
+    /// each: the grid routes every pair to the right cells.
+    #[test]
+    fn univmon_cells_count_each_subpopulation_s_own_pairs() {
+        let records = stream();
+        let cell = UnivMon::new(64, 3, 512, 8);
+        let mut hydra = Hydra::with_schema(3, 256, SCHEMA, HydraCounter::UnivMon(cell.clone()))
+            .expect("valid schema");
+        feed(&mut hydra, &records);
+        // Every subpopulation the stream writes: `{a}`, `{b}` and `{a, b}`.
+        let written: Vec<MatrixHash> = (0..A_VALUES)
+            .flat_map(|a| (0..B_VALUES).map(move |b| (a, b)))
+            .flat_map(|(a, b)| {
+                let (a, b) = (a.to_string(), b.to_string());
+                [
+                    [Some(a.clone()), None],
+                    [None, Some(b.clone())],
+                    [Some(a), Some(b)],
+                ]
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|key| {
+                hydra
+                    .subkey_hash(&[key[0].as_deref(), key[1].as_deref()])
+                    .unwrap()
+                    .1
+            })
+            .collect();
+
+        let mut alone = 0;
+        for q in subpopulations() {
+            let key = key_of(q);
+            let query = query_of(&key);
+            let (subkey, hash) = hydra.subkey_hash(&query).unwrap();
+            let sharers = |row: usize| {
+                let col = hydra.cells.col_for_row(&hash, row);
+                written
+                    .iter()
+                    .filter(|other| hydra.cells.col_for_row(*other, row) == col)
+                    .count()
+            };
+            if (0..hydra.rows).any(|row| sharers(row) > 1) {
+                continue;
+            }
+            alone += 1;
+            // Row `i`'s cell counts the pair followed by `i` as a `u32`.
+            let mut references = vec![cell.clone(); hydra.rows];
+            let mut pair = Vec::new();
+            for record in records.iter().filter(|r| contains(q, r)) {
+                cell_key_into(&subkey, &DataInput::U64(record.2), &mut pair);
+                for (row, reference) in references.iter_mut().enumerate() {
+                    let key = [pair.as_slice(), &(row as u32).to_le_bytes()].concat();
+                    reference.update_weighted_terminal(&DataInput::Bytes(&key), 1);
+                }
+            }
+            let references: Vec<HydraCounter> =
+                references.into_iter().map(HydraCounter::UnivMon).collect();
+            for what in [
+                HydraQuery::L1Norm,
+                HydraQuery::L2Norm,
+                HydraQuery::Cardinality,
+            ] {
+                let mut own: Vec<f64> = references
+                    .iter()
+                    .map(|reference| reference.query(&what).unwrap())
+                    .collect();
+                own.sort_by(f64::total_cmp);
+                let grid = hydra.query_key(&query, &what).unwrap();
+                assert_eq!(grid, own[own.len() / 2], "{q:?} {what}");
+            }
+        }
+        assert!(alone > 0, "no subpopulation has its cells to itself");
+    }
+
+    /// The `(Q, m)` key carries the metric value's type, so a top-k answer
+    /// returns values as they went in.
+    #[test]
+    fn top_k_returns_values_of_any_input_type() {
+        let cell = HydraCounter::UnivMon(UnivMon::new(16, 3, 256, 4));
+        let mut hydra = Hydra::with_schema(2, 4, ["g"], cell).unwrap();
+        let values = [
+            DataInput::Str("GET /index"),
+            DataInput::I64(-3),
+            DataInput::F64(2.5),
+            DataInput::Bytes(&[0, 1, 2]),
+        ];
+        for (times, value) in values.iter().enumerate() {
+            for _ in 0..=times {
+                hydra.update(&["x"], value, None).unwrap();
+            }
+        }
+        let found = hydra.query_top_k(&[Some("x")], 10).unwrap();
+        let expected: Vec<(OwnedDataInput, f64)> = values
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(times, value)| (value.to_owned_input(), (times + 1) as f64))
+            .collect();
+        assert_eq!(found, expected);
+    }
+
+    /// Both layouts survive the wire: a decoded Hydra keeps updating the way
+    /// its source did and still merges with it. An empty grid decodes to the
+    /// default, one-layer layout.
+    #[test]
+    fn update_layouts_round_trip_the_wire() {
+        let records = stream();
+        for one_layer in [true, false] {
+            let mut hydra = univmon_hydra(16, one_layer);
+            // An empty grid keeps its layout across the wire: it merges
+            // with a grid of its own layout and refuses the other.
+            let empty = Hydra::from_asapv1(&hydra.to_asapv1().unwrap()).unwrap();
+            assert!(
+                empty.clone().merge(&univmon_hydra(16, one_layer)).is_ok(),
+                "one_layer={one_layer}"
+            );
+            assert!(
+                empty.clone().merge(&univmon_hydra(16, !one_layer)).is_err(),
+                "one_layer={one_layer}"
+            );
+            feed(&mut hydra, &records[..500]);
+            let mut decoded = Hydra::from_asapv1(&hydra.to_asapv1().unwrap()).unwrap();
+            feed(&mut decoded, &records[500..1000]);
+            decoded.merge(&hydra).expect("same layout");
+        }
+    }
+
+    /// The layout is chosen on an empty grid: once a cell holds data, the
+    /// cells' layout is fixed, and switching would panic on the next update.
+    #[test]
+    fn standard_update_refuses_a_grid_holding_data() {
+        let mut hydra = univmon_hydra(8, true);
+        hydra.update(&["0", "1"], &DataInput::U64(1), None).unwrap();
+        assert!(hydra.with_standard_update().is_err());
+    }
+
+    /// The heap G-sums (`query_key_from_heaps`) read only the subpopulation's
+    /// own heap keys, so colliding subpopulations add nothing, but keys the
+    /// heaps evicted are lost: no guarantee, and they can under-count. This
+    /// reports their error against exact on the fixed-seed stream with
+    /// `w = 64` (cells shared by several subpopulations) and holds them to
+    /// the band observed there.
+    fn check_heap_g_sums(one_layer: bool) {
+        let records = stream();
+        let mut hydra = univmon_hydra(64, one_layer);
+        feed(&mut hydra, &records);
+        let mut worst = [0.0f64; 4];
+        for q in subpopulations() {
+            let exact = exact_frequencies(&records, q);
+            let key = key_of(q);
+            let query =
+                |what: HydraQuery| hydra.query_key_from_heaps(&query_of(&key), &what).unwrap();
+            let l1 = g_sum(&exact, |f| f);
+            let truth = [
+                l1,
+                g_sum(&exact, |f| f * f).sqrt(),
+                g_sum(&exact, |_| 1.0),
+                l1.log2() - g_sum(&exact, |f| f * f.log2()) / l1,
+            ];
+            let estimates = [
+                query(HydraQuery::L1Norm),
+                query(HydraQuery::L2Norm),
+                query(HydraQuery::Cardinality),
+                query(HydraQuery::Entropy),
+            ];
+            for i in 0..4 {
+                let error = (estimates[i] - truth[i]) / truth[i];
+                worst[i] = if error.abs() > worst[i].abs() {
+                    error
+                } else {
+                    worst[i]
+                };
+            }
+        }
+        println!(
+            "heap G-sums, one_layer={one_layer}: worst relative error L1 {:+.3}, L2 {:+.3}, distinct {:+.3}, entropy {:+.3}",
+            worst[0], worst[1], worst[2], worst[3]
+        );
+        let band = HEAP_G_SUM_BAND;
+        for (name, error) in ["L1", "L2", "distinct", "entropy"].iter().zip(worst) {
+            assert!(error.abs() <= band, "{name}: worst relative error {error}");
+        }
+    }
+
+    /// Just above the widest relative error the heap G-sums showed on this
+    /// stream, every one an under-count: standard update L1 −0.047, L2
+    /// −0.010, distinct −0.208, entropy −0.060; one-layer update L1 −0.372,
+    /// L2 −0.139, distinct −0.167, entropy −0.155.
+    const HEAP_G_SUM_BAND: f64 = 0.4;
+
+    #[test]
+    fn heap_g_sums_per_subpopulation_against_exact() {
+        check_heap_g_sums(false);
+    }
+
+    #[test]
+    fn heap_g_sums_per_subpopulation_against_exact_with_one_layer_update() {
+        check_heap_g_sums(true);
+    }
+
+    /// Unlike the cell G-sums, the heap G-sums of two subpopulations sharing
+    /// every cell (`w = 1`) are each subpopulation's own.
+    #[test]
+    fn heap_g_sums_ignore_colliding_subpopulations() {
+        let cell = HydraCounter::UnivMon(UnivMon::new(16, 3, 512, 4));
+        let mut hydra = Hydra::with_schema(3, 1, ["g"], cell).unwrap();
+        for m in 0..4u64 {
+            for _ in 0..10 {
+                hydra.update(&["x"], &DataInput::U64(m), None).unwrap();
+            }
+        }
+        for m in 0..6u64 {
+            hydra
+                .update(&["y"], &DataInput::U64(100 + m), Some(5))
+                .unwrap();
+        }
+        let heap =
+            |g: &str, what: HydraQuery| hydra.query_key_from_heaps(&[Some(g)], &what).unwrap();
+        let cell = |g: &str, what: HydraQuery| hydra.query_key(&[Some(g)], &what).unwrap();
+        assert_eq!(heap("x", HydraQuery::L1Norm), 40.0);
+        assert_eq!(heap("y", HydraQuery::L1Norm), 30.0);
+        assert_eq!(heap("x", HydraQuery::Cardinality), 4.0);
+        assert_eq!(heap("y", HydraQuery::Cardinality), 6.0);
+        assert_eq!(cell("x", HydraQuery::L1Norm), 70.0, "the cell holds both");
+        assert!((heap("x", HydraQuery::Entropy) - 2.0).abs() < 1e-9);
+        assert!(
+            hydra
+                .query_key_from_heaps(&[Some("x")], &HydraQuery::Quantile(0.5))
+                .is_err()
+        );
     }
 }

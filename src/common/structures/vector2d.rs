@@ -122,8 +122,9 @@ impl<T> Vector2D<T> {
         self.data.resize(self.rows * self.cols, value);
     }
 
+    /// Column `hashed_val` selects in `row`.
     #[inline(always)]
-    fn col_for_row<Hash: MatrixFastHash>(&self, hashed_val: &Hash, row: usize) -> usize {
+    pub(crate) fn col_for_row<Hash: MatrixFastHash>(&self, hashed_val: &Hash, row: usize) -> usize {
         // Decode with the (mask_bits, mask) pair cached at construction —
         // identical result to recomputing them from `self.cols`, without the
         // per-row ilog2/shift. `fold_to_col` owns the pow2-skip invariant.

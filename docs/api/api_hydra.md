@@ -15,13 +15,44 @@ fans its row out into all `2^D - 1` non-empty subpopulations.
 
 ```rust
 fn with_schema<S, I>(rows: usize, cols: usize, schema: I, prototype: HydraCounter) -> Result<Self, String>
+fn with_standard_update(self) -> Result<Self, String>
 ```
+
+UnivMon cells take the paper's one-layer update (§5) by default: each
+`(Q, m)` pair updates only the deepest layer it is sampled into
+(`UnivMon::update_weighted_terminal`), one Count Sketch and heap per cell
+instead of two on average, and queries rebuild the sampled layers.
+
+- While the heaps are incomplete this layout reads entropy off: one 64-key
+  cell of a 300-value Zipf(1.1) stream reads 6.14 against an exact 5.71, and
+  is exact with 256-key heaps. Size `heap_size` for the distinct values a
+  cell holds when entropy matters.
+- UnivMon's distinct-count proof ([UnivMon](./api_univmon.md#distinct-count-standard-mode))
+  covers the standard update only.
+
+`with_standard_update` opts into the standard update, which updates every
+layer a pair is sampled into. `Err` for other counters, and for a grid whose
+cells already hold data (a cell cannot change layout). The layout is carried
+in the ASAPv1 metadata (`cell_one_layer_update`), so a decoded grid, an empty
+one included, keeps it.
 
 ## Insert/Update
 
 ```rust
 fn update(&mut self, key: &[&str], value: &DataInput, count: Option<i32>) -> Result<(), String>
 ```
+
+UnivMon cells count the pair `(Q, m)` of the subpopulation and the value, the
+paper's accuracy-improving heuristic (§5); other counters count `m`. The pair
+is one `bytes` key: the subkey's length (`u32`, little-endian), the subkey, a
+tag naming the value's `DataInput` variant and its little-endian bytes. The
+value's type is part of the key (`I64(5)` and `U64(5)` are different values);
+`Str` and `String` share a tag. Row `i`'s cell counts the pair followed by `i`
+(`u32`, little-endian), so the `r` rows hash a pair independently: two pairs
+of one subpopulation that share a counter in one row's cell share one in
+another row only by chance, and the median over rows removes such a
+collision. Each heap key is therefore the pair plus 4 bytes; `query_top_k`
+strips the suffix.
 
 ## Query
 
@@ -30,8 +61,39 @@ fn query_key(&self, key: &[Option<&str>], query: &HydraQuery) -> Result<f64, Str
 fn query_frequency(&self, key: &[Option<&str>], value: &DataInput) -> Result<f64, String>
 fn query_cdf(&self, key: &[Option<&str>], threshold: f64) -> Result<f64, String>
 fn query_group_total(&self, key: &[Option<&str>]) -> Result<f64, String>
+fn query_top_k(&self, key: &[Option<&str>], k: usize) -> Result<Vec<(OwnedDataInput, f64)>, String>
 fn schema(&self) -> &[String]
 ```
+
+UnivMon cells (Hydra-sketch, §4.4):
+
+- `query_frequency` returns the median over rows of the `(Q, m)` counter: the
+  Count Sketch estimate of layer 0 (of the pair's own layer under the
+  one-layer update). Colliding subpopulations add only Count Sketch noise,
+  never their own counts of `m`.
+- `query_top_k` collects the heap keys of the subpopulation from every layer
+  of its `r` cells, estimates each as `query_frequency` does, and returns the
+  `k` largest (positive estimates only, ties broken on the encoded key),
+  values decoded back to `OwnedDataInput`. Other counters return an error.
+- `query_key_from_heaps` answers `L1Norm`, `L2Norm`, `Cardinality` and
+  `Entropy` from the queried subpopulation's own heap keys, as the paper's
+  prototype does: each cell runs UnivMon's recurrence on those keys alone,
+  and the median over rows is returned.
+  Colliding subpopulations add nothing, but the heaps are shared by every
+  subpopulation of the cell and the keys they evicted are missing. **No
+  guarantee; it can under-count.** On the unit tests' fixed-seed stream
+  (20 subpopulations, `w = 64`, 64-key heaps) the worst relative errors were
+  all under-counts: standard update L1 −4.7%, L2 −1.0%, distinct −20.8%,
+  entropy −6.0%; one-layer update L1 −37.2%, L2 −13.9%, distinct −16.7%,
+  entropy −15.5%.
+- The G-sums of `query_key` (`L1Norm`, `L2Norm`, `Cardinality`) are read
+  from the whole cell. Over `(Q, m)` keys a cell's G-sum is the queried
+  subpopulation's `G_i` plus each colliding subpopulation's own G-sum, the
+  noise term of the paper's Theorem 2, so with probability `1 − δ`
+  `G_i(1 − ε_US) ≤ Ĝ_i ≤ G_i(1 + ε_US) + ε·G_S`, where `G_S` is the G-sum
+  over every subpopulation of the stream (the post-fan-out mass).
+  `Entropy` is read from the whole cell as well, but it is not a G-sum (it
+  divides `Σ f·log f` by `L1`), so Theorem 2 gives it no bound.
 
 A key is positional and full width: one value per column on `update`, and on a
 query `Some(v)` to constrain a column or `None` to leave it free, with at least
@@ -61,13 +123,36 @@ only if every row does:
 
 Negative counts void the bound.
 
+Grids written before cells counted `(Q, m)` pairs carry bare-value keys
+(`cell_key_type` `"u64"`, `"string"`, …) and no layout field, so they decode
+with the standard update. What still works on such a grid:
+
+- it can be read: `query_key`'s whole-cell G-sums (L1, L2, distinct count)
+  are correct;
+- `query_top_k` returns nothing and `query_frequency` reads about 0, since
+  no cell holds the `(Q, m)` keys they look up;
+- it cannot be updated and re-encoded: a new update adds `bytes` keys to
+  heaps that hold the old variant, and `to_asapv1` then fails ("cells mix
+  key variants");
+- merging it with a newer grid built with `with_standard_update()` is
+  allowed and mixes the two key schemes; merging it with a grid of the
+  default one-layer layout returns the layout-mismatch `Err` ("Hydra
+  one-layer and standard UnivMon cells cannot merge").
+
 ## Merge
 
 ```rust
 fn merge(&mut self, other: &Hydra) -> Result<(), String>
 ```
 
-`Err` when KLL cells differ in `k` or `m`.
+`Err` when KLL cells differ in `k` or `m`, and when one grid takes the
+one-layer update and the other the standard one.
+
+UnivMon cells merge their counters and rebuild each heap from both inputs'
+candidates, so frequencies, L1 and L2 equal one grid built over the union.
+The paper's heap-only merge (§5) is not offered: it leaves the Count Sketch
+counters holding one input's data, so L2, frequency estimates and every later
+update would read partial counters.
 
 ## Serialization
 
@@ -89,7 +174,8 @@ and the counter's own structural params — `cell_rows`, `cell_cols`,
 `cell_counter_type` (`"i32"`) and `cell_mode` (`"fast"`) for the two matrix
 counters; `cell_precision` for HyperLogLog; `cell_k`, `cell_m` and
 `cell_item_type` (`"f64"`) for KLL; `cell_layers`, `cell_rows`, `cell_cols`,
-`cell_heap_size` and `cell_key_type` for UnivMon.
+`cell_heap_size`, `cell_key_type` and, for a one-layer grid,
+`cell_one_layer_update` for UnivMon.
 
 The payload is the counters' raw state, row-major over the grid: `[counts]` for
 the matrix counters, `[registers]` for HyperLogLog, `[cells]` for KLL and

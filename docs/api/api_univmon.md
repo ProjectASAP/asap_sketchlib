@@ -63,8 +63,13 @@ fn estimate_l2(&self) -> f64
 fn estimate_entropy(&self) -> f64
 fn estimate_cardinality(&self) -> f64
 fn estimate_g_sum<F>(&self, g: F, count_every_key: bool) -> f64
+fn estimate_frequency(&self, key: &DataInput) -> f64
 fn top_layer_complete(&self) -> bool
 ```
+
+`estimate_frequency` is the Count Sketch estimate of `key`'s frequency read
+from layer 0, which sees every key, in standard mode, and from the key's own
+stratum in terminal mode.
 
 Because UnivMon accepts only non-negative updates, `estimate_l1()` returns the
 exact tracked total weight. `estimate_entropy()` is Shannon entropy in bits

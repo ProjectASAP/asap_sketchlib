@@ -12,6 +12,25 @@ signals a backwards-compatible change.
 
 ### Added
 
+- **Hydra-sketch on UnivMon cells** (VLDB 2022 Hydra, §4.4–§5): UnivMon
+  cells now count `(subpopulation, value)` pairs (the paper's
+  accuracy-improving heuristic), so two subpopulations sharing a cell keep
+  their own counts. Each Hydra row's cell counts the pair under its row
+  index (heap keys grow by 4 bytes), so the median over rows also removes a
+  collision between two pairs of one subpopulation. New `Hydra::query_top_k` returns a subpopulation's `k`
+  most frequent values with estimated counts; `Hydra::query_frequency`
+  (`HydraQuery::Frequency`) now answers on UnivMon cells;
+  `Hydra::query_key_from_heaps` reads a subpopulation's statistics from its
+  own heap keys (no guarantee, can under-count). UnivMon cells take the paper's
+  one-layer update by default; `Hydra::with_standard_update` opts back into
+  the standard update. The `HydraUnivMon` capability row gains
+  `ItemFrequency` (merge as if built over the union) and `TopK`
+  (approximate). New `UnivMon::estimate_frequency`. UnivMon cells' heap keys
+  are now `bytes`; the cell G-sums (not entropy) keep Theorem 2's bound. The
+  ASAPv1 Hydra UnivMon metadata gains `cell_one_layer_update`, written only
+  for one-layer grids. Grids written before decode with the standard update
+  and can be read, but not updated and re-encoded.
+
 - **Zero-copy sketch views** (`views` module): `DdSketch`, `Kll<f64>` and
   `CountMinF64` write `to_view_bytes` (little-endian fixed fields, 8-byte
   aligned arrays; DDSketch bucket counts at the narrowest of `u8`/`u16`/`u32`/`u64`

@@ -53,7 +53,9 @@ const DECIDED: &[(SketchAlgorithm, Option<MergeInputRule>, Readouts)] = &[
     (F::HydraCountSketch, Some(D), &[(ItemFrequency, U)]),
     (F::HydraKLL, Some(D), QUANTILE_RANK),
     (F::HydraHLL, Some(O), &[(Distinct, U)]),
-    (F::HydraUnivMon, Some(D), &[(Total, U), (Distinct, U), (FrequencyL2, U), (FrequencyEntropy, A)]),
+    (F::HydraUnivMon, Some(D), &[
+        (Total, U), (Distinct, U), (FrequencyL2, U), (FrequencyEntropy, A), (ItemFrequency, U), (TopK, A),
+    ]),
     #[cfg(feature = "experimental")]
     (F::CountMinSketchHLL, Some(O), &[(KeyDistinct, U)]),
     #[cfg(feature = "experimental")]
@@ -175,7 +177,7 @@ fn probe(family: SketchAlgorithm) -> Vec<(StatisticKind, f64, f64)> {
         F::HydraHLL => self_merge(hydra(HydraCounter::Hll(HyperLogLog::<Ertl>::new())), add3, merge,
             |s| vec![(Distinct, query(s, HydraQuery::Cardinality))]),
         F::HydraUnivMon => self_merge(hydra(HydraCounter::UnivMon(UnivMon::new(4, 3, 64, 4))), add3, merge,
-            |s| vec![(Total, query(s, HydraQuery::L1Norm))]),
+            |s| vec![(Total, query(s, HydraQuery::L1Norm)), (ItemFrequency, s.query_frequency(&G, &K).unwrap())]),
         #[cfg(feature = "experimental")]
         F::CountMinSketchHLL => self_merge(CountMinHll::<DefaultXxHasher>::with_dimensions(3, 64, 10),
             |s| keys(20).for_each(|v| s.update(&K, &v)), |a, b| a.merge(b).unwrap(), |s| vec![(KeyDistinct, s.estimate(&K))]),
