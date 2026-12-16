@@ -447,6 +447,7 @@ fn hydra_univmon_item_frequency_is_within_epsilon_n_with_probability_one_minus_d
     let trials = 60;
     for standard in [false, true] {
         let mut failures = 0;
+        let mut worst = 0.0f64;
         for trial in 0..trials {
             let mut rng = rng(111, trial);
             let mut h = univmon_hydra(arity, standard);
@@ -469,6 +470,12 @@ fn hydra_univmon_item_frequency_is_within_epsilon_n_with_probability_one_minus_d
                     truth += weight;
                 }
             }
+            // A planted heavy item: 300 more of value 0 in the target
+            // subpopulation, so a wrong estimate cannot hide under the
+            // loose `ε·N`.
+            hydra_update(&mut h, target, arity, &DataInput::U64(0), 300);
+            truth += 300;
+            n += 300;
             let values = flow_values(target, arity);
             let estimate = h
                 .query_frequency(&[Some(values[0].as_str())], &DataInput::U64(0))
@@ -476,7 +483,12 @@ fn hydra_univmon_item_frequency_is_within_epsilon_n_with_probability_one_minus_d
             if (estimate - truth as f64).abs() > bound.epsilon * n as f64 {
                 failures += 1;
             }
+            worst = worst.max((estimate - truth as f64).abs());
         }
+        // The bound is loose (`ε·N` is near 800 here); the estimates of the
+        // planted item were exact on this seed, so a wrong reading, such as
+        // another subpopulation's count of value 0, fails here.
+        assert!(worst <= 2.0, "standard={standard}: worst error {worst}");
         assert!(
             failures <= allowed_failures(trials as usize, delta),
             "standard={standard}: {failures}/{trials} beyond eps={} at delta={delta}",
@@ -534,11 +546,24 @@ fn hydra_univmon_top_k_bound_unions_item_frequency_over_the_keys() {
         *exact.entry((group, value)).or_insert(0u64) += 1;
         n += 1;
     }
+    // A planted heavy item per subpopulation: 40 records of `100 + group`.
+    for group in 0..50u64 {
+        hydra_update(&mut h, group, arity, &DataInput::U64(100 + group), 40);
+        *exact.entry((group, 100 + group)).or_insert(0u64) += 40;
+        n += 40;
+    }
+    let mut worst = 0.0f64;
     let bound =
         Hydra::theoretical_error(StatisticKind::TopK, &p, &data(20 * 50), UM_DELTA).unwrap();
     for group in 0..50u64 {
         let values = flow_values(group, arity);
-        for (value, estimate) in h.query_top_k(&[Some(values[0].as_str())], 5).unwrap() {
+        let reported = h.query_top_k(&[Some(values[0].as_str())], 5).unwrap();
+        assert_eq!(
+            reported.first().map(|(value, _)| value.clone()),
+            Some(asap_sketchlib::OwnedDataInput::U64(100 + group)),
+            "group {group}: the planted item first"
+        );
+        for (value, estimate) in reported {
             let asap_sketchlib::OwnedDataInput::U64(value) = value else {
                 panic!("values go in as u64");
             };
@@ -547,8 +572,12 @@ fn hydra_univmon_top_k_bound_unions_item_frequency_over_the_keys() {
                 (estimate - truth).abs() <= bound.epsilon * n as f64,
                 "group {group} item {value}: {estimate} vs {truth}"
             );
+            worst = worst.max((estimate - truth).abs());
         }
     }
+    // Exact on this seed; the bound alone (`ε·N` in the thousands) could not
+    // catch a wrong count.
+    assert!(worst <= 2.0, "worst error {worst}");
 }
 
 /// With the schema's label bytes and the longest record's value bytes, the
@@ -650,6 +679,63 @@ fn hydra_univmon_ops_are_within_their_formulas() {
         assert_ops_within("top-k", top_k.unwrap(), || {
             h.query_top_k(&query, 5).unwrap()
         });
+        // The cell G-sums, which the one-layer update reads through a
+        // query-time rebuild of its strata.
+        use asap_sketchlib::input::HydraQuery;
+        for (statistic, readout) in [
+            (StatisticKind::Distinct, HydraQuery::Cardinality),
+            (StatisticKind::FrequencyL2, HydraQuery::L2Norm),
+            (StatisticKind::FrequencyEntropy, HydraQuery::Entropy),
+        ] {
+            let ops = Hydra::theoretical_query_ops(statistic, &p, &data).unwrap();
+            assert_ops_within(&format!("{statistic:?}, standard={standard}"), ops, || {
+                h.query_key(&query, &readout).unwrap()
+            });
+        }
+    }
+}
+
+/// UnivMon's distinct-count proof covers the standard update only, so a
+/// Hydra of one-layer cells has no Distinct bound; its FrequencyL2 sums the
+/// `L` strata's estimates, each failing on its own, so its bound is weaker
+/// than the standard update's, or absent. Both query formulas price the
+/// one-layer layout's extra work.
+#[test]
+fn hydra_univmon_bounds_and_query_ops_follow_the_update_layout() {
+    let data = HydraData {
+        n: Some(100_000),
+        total_weight: Some(100_000),
+        group_distinct: Some(20_000),
+        group_l2: Some(30_000.0),
+        cell: CellData {
+            // No more keys than a 16-key heap holds, so the distinct-count
+            // bound's top layer never overflows.
+            flow: FlowData {
+                distinct: Some(16),
+                ..FlowData::default()
+            },
+            ..CellData::default()
+        },
+        ..HydraData::default()
+    };
+    let (one_layer, standard) = (
+        univmon_hydra_params(1, false),
+        univmon_hydra_params(1, true),
+    );
+    let distinct = |p| Hydra::theoretical_error(StatisticKind::Distinct, p, &data, Some(0.5));
+    assert!(distinct(&standard).is_some());
+    assert_eq!(distinct(&one_layer), None);
+    let l2 = |p| Hydra::theoretical_error(StatisticKind::FrequencyL2, p, &data, None);
+    let standard_l2 = l2(&standard).expect("standard update L2 bound");
+    if let Some(one_layer_l2) = l2(&one_layer) {
+        assert!(
+            one_layer_l2.delta > standard_l2.delta,
+            "{one_layer_l2:?} vs {standard_l2:?}"
+        );
+    }
+    for statistic in [StatisticKind::Distinct, StatisticKind::FrequencyL2] {
+        let ops = |p| Hydra::theoretical_query_ops(statistic, p, &data).unwrap();
+        assert!(ops(&one_layer) > ops(&standard), "{statistic:?}");
     }
 }
 
