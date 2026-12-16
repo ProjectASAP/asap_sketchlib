@@ -172,6 +172,11 @@ struct HydraUnivMonMetadata {
     cell_cols: u32,
     cell_heap_size: u32,
     cell_key_type: String,
+    /// Whether the cells take the one-layer update. Written only when true;
+    /// absent, as in every grid written before the one-layer update
+    /// existed, means the standard update.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cell_one_layer_update: bool,
 }
 
 /// Builds the matrix-counter metadata from the hasher's [`HashProfile`], so the
@@ -243,6 +248,7 @@ fn hydra_univmon_metadata<H: HashProfile>(
     grid: &HydraGrid,
     shape: &UnivMonShape,
     cell_key_type: &str,
+    one_layer_update: bool,
 ) -> HydraUnivMonMetadata {
     HydraUnivMonMetadata {
         metadata_version: 1,
@@ -259,6 +265,7 @@ fn hydra_univmon_metadata<H: HashProfile>(
         cell_cols: shape.cols,
         cell_heap_size: shape.heap_size,
         cell_key_type: cell_key_type.to_string(),
+        cell_one_layer_update: one_layer_update,
     }
 }
 
@@ -840,8 +847,19 @@ impl Hydra {
                 ));
             }
         });
+        if let Some(cell) = cell_off_layout(self.cells.as_slice(), self.one_layer_update) {
+            return Err(encode_error(format!(
+                "ASAPv1 Hydra envelope: cell ({}, {}) was updated in the other layout than the grid's {}",
+                cell / self.cols,
+                cell % self.cols,
+                layout_name(self.one_layer_update)
+            )));
+        }
         let metadata = rmp_serde::to_vec_named(&hydra_univmon_metadata::<DefaultXxHasher>(
-            grid, &shape, key_type,
+            grid,
+            &shape,
+            key_type,
+            self.one_layer_update,
         ))?;
         let payload = pack_univmon_cells(key_type, &payloads)?;
         Ok(envelope::encode(kind::HYDRA_UNIVMON, &metadata, &payload))
@@ -1063,6 +1081,7 @@ impl Hydra {
                 },
                 &shape,
                 &meta.cell_key_type,
+                meta.cell_one_layer_update,
             )
         {
             return Err(decode_error(
@@ -1102,12 +1121,16 @@ impl Hydra {
                 &envelope_bytes,
             )?));
         }
-        // The layout is read back from the cells: a grid with any
-        // standard-mode cell keeps the standard update, any other (an empty
-        // grid included) the default one-layer update.
-        let one_layer_update = !counters.iter().any(
-            |cell| matches!(cell, HydraCounter::UnivMon(u) if u.update_mode() == UnivMonUpdateMode::Standard),
-        );
+        // The layout is the metadata's; every cell holding data must agree.
+        let one_layer_update = meta.cell_one_layer_update;
+        if let Some(cell) = cell_off_layout(&counters, one_layer_update) {
+            return Err(decode_error(format!(
+                "ASAPv1 Hydra envelope: cell ({}, {}) was updated in the other layout than the grid's {}",
+                cell / cols,
+                cell % cols,
+                layout_name(one_layer_update)
+            )));
+        }
         let mut counters = counters.into_iter();
         let sketches = Vector2D::from_fn(rows, cols, |_, _| {
             counters.next().expect("one counter per grid cell")
@@ -1125,6 +1148,27 @@ impl Hydra {
             schema: schema_of(&meta.schema)?,
             one_layer_update,
         })
+    }
+}
+
+/// The first UnivMon cell holding data in the other update layout than
+/// `one_layer_update`, as an index into `cells`.
+fn cell_off_layout(cells: &[HydraCounter], one_layer_update: bool) -> Option<usize> {
+    let other = if one_layer_update {
+        UnivMonUpdateMode::Standard
+    } else {
+        UnivMonUpdateMode::Terminal
+    };
+    cells
+        .iter()
+        .position(|cell| matches!(cell, HydraCounter::UnivMon(u) if u.update_mode() == other))
+}
+
+fn layout_name(one_layer_update: bool) -> &'static str {
+    if one_layer_update {
+        "one-layer"
+    } else {
+        "standard"
     }
 }
 
@@ -1837,6 +1881,7 @@ mod tests {
                 },
                 &shape,
                 &base.cell_key_type,
+                base.cell_one_layer_update,
             )
         };
         let shape = || UnivMonShape {

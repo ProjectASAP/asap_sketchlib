@@ -28,20 +28,22 @@
 //! - [`Hydra::query_frequency`] estimates `m`'s frequency inside `Q` from the
 //!   `(Q, m)` counter of each row's cell, and returns the median. Row `i`'s
 //!   cell counts the pair under its own key, the pair followed by `i`
-//!   ([`row_keys_into`]), so the rows hash it independently and the median
+//!   (`row_keys_into`), so the rows hash it independently and the median
 //!   also removes a collision between two pairs of one subpopulation;
 //! - [`Hydra::query_top_k`] takes the heap keys of the `r` cells that belong
 //!   to `Q` as candidates, estimates each the same way, and returns the `k`
 //!   largest;
-//! - the G-sums ([`HydraQuery::L1Norm`], `L2Norm`, `Cardinality`, `Entropy`)
-//!   are read from the whole cell, as before. Over `(Q, m)` keys the cell's
-//!   G-sum is `G_i` plus each colliding subpopulation's own G-sum, the
-//!   quantity Theorem 2's proof bounds, so
-//!   `G_i(1 − ε_US) ≤ Ĝ_i ≤ G_i(1 + ε_US) + ε·G_S` holds as stated;
-//! - [`Hydra::query_key_from_heaps`] reads the same G-sums from the queried
-//!   subpopulation's heap keys alone, as the prototype does: colliding
-//!   subpopulations add nothing, but keys the heaps evicted are lost, so it
-//!   has no guarantee and can under-count.
+//! - the G-sums ([`HydraQuery::L1Norm`], `L2Norm`, `Cardinality`) are read
+//!   from the whole cell, as before. Over `(Q, m)` keys the cell's G-sum is
+//!   `G_i` plus each colliding subpopulation's own G-sum, the quantity
+//!   Theorem 2's proof bounds, so `G_i(1 − ε_US) ≤ Ĝ_i ≤ G_i(1 + ε_US) + ε·G_S`
+//!   holds as stated. [`HydraQuery::Entropy`] is read from the whole cell too,
+//!   but entropy is not a G-sum (it divides `Σ f·log f` by `L1`), so Theorem 2
+//!   gives it no bound;
+//! - [`Hydra::query_key_from_heaps`] reads the same statistics from the
+//!   queried subpopulation's heap keys alone, as the prototype does:
+//!   colliding subpopulations add nothing, but keys the heaps evicted are
+//!   lost, so it has no guarantee and can under-count.
 //!
 //! UnivMon cells take §5's one-layer update by default: each pair updates
 //! only the deepest layer it is sampled into
@@ -68,6 +70,7 @@
 //!   the key here is length-prefixed so that any label or value round-trips.
 
 use crate::input::{HydraCounter, HydraQuery};
+use crate::sketch_framework::univmon::UnivMonUpdateMode;
 use crate::{
     DataInput, HYDRA_SEED_INDEX, MatrixHash, OwnedDataInput, Vector2D, hash_for_matrix_seeded,
 };
@@ -380,14 +383,20 @@ impl Hydra {
     /// one-layer update: each `(Q, m)` pair updates every layer it is
     /// sampled into, two Count Sketches and heaps per cell on average
     /// instead of one. UnivMon's distinct-count bound and unbiased entropy
-    /// under incomplete heaps hold for this layout. Call it on a new grid.
-    /// `Err` for any other cell counter.
+    /// under incomplete heaps hold for this layout. `Err` for any other cell
+    /// counter, and for a grid whose cells already hold data: a cell cannot
+    /// change layout.
     pub fn with_standard_update(mut self) -> Result<Self, String> {
         if !matches!(self.prototype, HydraCounter::UnivMon(_)) {
             return Err(format!(
                 "Hydra standard update needs UnivMon cells, not {}",
                 self.prototype
             ));
+        }
+        if self.cells.as_slice().iter().any(|cell| {
+            matches!(cell, HydraCounter::UnivMon(u) if u.update_mode() != UnivMonUpdateMode::Unset)
+        }) {
+            return Err("Hydra update layout is chosen on an empty grid; its cells hold data".to_string());
         }
         self.one_layer_update = false;
         Ok(self)
@@ -521,7 +530,7 @@ impl Hydra {
     /// `Entropy`, UnivMon cells only, median over rows.
     ///
     /// Each cell runs UnivMon's recurrence on the heap keys of that
-    /// subpopulation alone ([`UnivMon::estimate_g_sum_of_keys`](crate::UnivMon::estimate_g_sum_of_keys)),
+    /// subpopulation alone (`UnivMon::estimate_g_sum_of_keys`),
     /// so colliding subpopulations add nothing. **No guarantee:** the heaps
     /// are shared by every subpopulation of the cell, and the keys they
     /// evicted are missing, so the estimate can under-count. For a bound
@@ -1721,7 +1730,6 @@ mod univmon_cell_tests {
     use super::*;
     use crate::UnivMon;
     use crate::common::OwnedDataInput;
-    use crate::sketch_framework::univmon::UnivMonUpdateMode;
     use crate::test_utils::sample_zipf_u64;
     use std::collections::HashMap;
 

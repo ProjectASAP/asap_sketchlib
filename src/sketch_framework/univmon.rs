@@ -342,7 +342,7 @@ impl UnivMon {
     /// recurrence run on the substream of those keys, with the candidates
     /// the heaps happen to hold. Keys of that substream the heaps evicted are
     /// missing, so it can under-count, and it carries no error bound.
-    pub fn estimate_g_sum_of_keys<F, K>(&self, g: F, count_every_key: bool, keep: K) -> f64
+    pub(crate) fn estimate_g_sum_of_keys<F, K>(&self, g: F, count_every_key: bool, keep: K) -> f64
     where
         F: Fn(f64) -> f64,
         K: Fn(&OwnedDataInput) -> bool,

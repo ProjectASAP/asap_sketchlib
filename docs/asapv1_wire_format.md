@@ -820,7 +820,7 @@ A fixed-size counter tiles one array whose length the metadata fixes exactly (`r
 | `0x07 0x00` KLL | yes, no seed index | `rows`, `cols`, `schema`, `cell_k`, `cell_m`, `cell_item_type` |
 | `0x07 0x01` / `0x07 0x02` | yes, `matrix_seed_index` | `rows`, `cols`, `schema`, `cell_rows`, `cell_cols`, `cell_counter_type`, `cell_mode` |
 | `0x07 0x03` HLL | yes, `canonical_seed_index` | `rows`, `cols`, `schema`, `cell_precision` |
-| `0x07 0x05` UnivMon (and the retired `0x07 0x04`) | yes, no seed index | `rows`, `cols`, `schema`, `cell_layers`, `cell_rows`, `cell_cols`, `cell_heap_size`, `cell_key_type` |
+| `0x07 0x05` UnivMon (and the retired `0x07 0x04`) | yes, no seed index | `rows`, `cols`, `schema`, `cell_layers`, `cell_rows`, `cell_cols`, `cell_heap_size`, `cell_key_type`, and `cell_one_layer_update` (bool) only when true |
 
 `schema` is carried as the label list alone. `KeySchema` holds `labels` plus a pre-escaped cache; the cache is a pure function of the labels (the `\`, `:` and `;` escape), so only `labels` reaches the wire and `TryFrom<Vec<String>>` rebuilds and re-validates the rest. `schema` must round-trip exactly: changing it would invalidate every subkey already hashed into the grid.
 
@@ -842,6 +842,7 @@ The KLL counter's optional `compaction_seed` is not carried, so the bounded cost
 6. The three variable-size counters rebuild each cell **through that counter's own decoder** — the cell's blocks are wrapped back into the counter's envelope and handed to it — so every rule that decoder enforces holds for a Hydra cell too: KLL's level layout and `k` / `m` bounds (`0x07 0x00`), HLL's register count (`0x07 0x03`), UnivMon's per-layer geometry and heap runs (`0x07 0x05`; a retired `0x07 0x04` cell is first rewritten in the current §3.15 shape, its `l2` dropped). The two tiled matrix variants (`0x07 0x01` / `0x07 0x02`) do not: their cells are cut out of the flat `counts` run and built directly from storage, never through the counter's own `from_asapv1`, so what guards them is rule 3's geometry bounds and rule 4's length check and nothing further. There is nothing left for a counter decoder to check — a fixed-size matrix has no state beyond its cells — but a Go implementer must not expect a nested decode to run there.
 7. `schema` is re-validated through `KeySchema::try_from`: non-empty, at most `MAX_KEY_COLUMNS` labels, no duplicates.
 8. `prototype` is rebuilt as a fresh counter of the declared geometry; nothing about it is read from the payload.
+9. `cell_one_layer_update` (`0x07 0x05` only) names the grid's update layout: `true` for the one-layer update, absent for the standard update (every grid written before the field existed is standard). Encoders write it only when `true`. Every cell holding data must have been updated in that layout (its `update_mode`, §3.15: `2` terminal-only for one-layer, `1` standard otherwise); a disagreement is rejected on both sides.
 
 Rules 3 and 4 are enforced on the **encode** side too, along with a grid whose declared `rows` / `cols` disagree with its storage, a grid mixing counter variants, a cell whose geometry differs from the prototype's, UnivMon cells mixing `OwnedDataInput` key variants, and a `prototype` holding data. So the format never emits bytes it would refuse to read back.
 

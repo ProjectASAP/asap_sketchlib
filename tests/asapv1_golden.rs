@@ -1624,6 +1624,11 @@ fn hydra_grid(
     cells: Vec<HydraCounter>,
 ) -> Hydra {
     let mut hydra = Hydra::with_schema(rows, cols, HYDRA_SCHEMA, prototype).expect("valid schema");
+    // The fixtures' UnivMon cells were updated in the standard layout,
+    // which a grid written before the layout field always is.
+    if matches!(hydra.prototype, HydraCounter::UnivMon(_)) {
+        hydra = hydra.with_standard_update().expect("an empty UnivMon grid");
+    }
     let mut cells = cells.into_iter();
     hydra.cells = Vector2D::from_fn(rows, cols, |_, _| cells.next().expect("one cell each"));
     assert!(cells.next().is_none(), "one cell per grid position");

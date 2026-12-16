@@ -64,13 +64,8 @@ fn estimate_entropy(&self) -> f64
 fn estimate_cardinality(&self) -> f64
 fn estimate_g_sum<F>(&self, g: F, count_every_key: bool) -> f64
 fn estimate_frequency(&self, key: &DataInput) -> f64
-fn estimate_g_sum_of_keys<F, K>(&self, g: F, count_every_key: bool, keep: K) -> f64
 fn top_layer_complete(&self) -> bool
 ```
-
-`estimate_g_sum_of_keys` runs `estimate_g_sum`'s recurrence on the heap keys
-`keep` accepts only. Keys of that substream the heaps evicted are missing, so
-it can under-count and carries no error bound.
 
 `estimate_frequency` is the Count Sketch estimate of `key`'s frequency read
 from layer 0, which sees every key, in standard mode, and from the key's own
