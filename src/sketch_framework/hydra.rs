@@ -98,13 +98,19 @@ pub const MAX_KEY_COLUMNS: usize = 16;
 /// Appends `s` to `out`, escaping the structural characters (`:` and `;`) and
 /// the escape character itself, so that the subkey encoding stays injective for
 /// labels and values that contain them.
-fn push_escaped(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        if matches!(ch, '\\' | ':' | ';') {
-            out.push('\\');
+fn push_escaped(out: &mut Vec<u8>, s: &str) {
+    // The escaped characters are ASCII, so working on bytes keeps UTF-8;
+    // runs between them are copied whole.
+    let bytes = s.as_bytes();
+    let mut run_start = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if matches!(byte, b'\\' | b':' | b';') {
+            out.extend_from_slice(&bytes[run_start..i]);
+            out.push(b'\\');
+            run_start = i;
         }
-        out.push(ch);
     }
+    out.extend_from_slice(&bytes[run_start..]);
 }
 
 /// The key columns of a Hydra, plus the pre-escaped label forms used to build
@@ -152,10 +158,10 @@ impl TryFrom<Vec<String>> for KeySchema {
         let escaped_labels = labels
             .iter()
             .map(|label| {
-                let mut escaped = String::with_capacity(label.len());
+                let mut escaped = Vec::with_capacity(label.len());
                 push_escaped(&mut escaped, label);
                 escaped.shrink_to_fit();
-                escaped
+                String::from_utf8(escaped).expect("escaping ASCII keeps UTF-8")
             })
             .collect();
 
@@ -183,16 +189,6 @@ impl KeySchema {
     #[inline]
     pub fn labels(&self) -> &[String] {
         &self.labels
-    }
-
-    /// Upper bound on the encoded length of any subkey over `values`.
-    #[inline]
-    fn encoded_capacity(&self, values: &[&str]) -> usize {
-        self.escaped_labels
-            .iter()
-            .map(|label| label.len() + 2)
-            .sum::<usize>()
-            + values.iter().map(|value| 2 * value.len()).sum::<usize>()
     }
 
     /// Rejects a key whose width does not match the schema.
@@ -225,20 +221,19 @@ impl KeySchema {
         Ok((mask, values))
     }
 
-    /// Writes the canonical encoding of the subpopulation
-    /// `{ labels[i] = values[i] : bit i of mask is set }` into `buf`.
+    /// Appends the canonical encoding of the subpopulation
+    /// `{ labels[i] = values[i] : bit i of mask is set }` to `buf`.
     #[inline]
-    fn encode_subkey_into(&self, values: &[&str], mask: u32, buf: &mut String) {
+    fn encode_subkey_into(&self, values: &[&str], mask: u32, buf: &mut Vec<u8>) {
         debug_assert_eq!(values.len(), self.labels.len());
-        buf.clear();
         let mut first = true;
         for (col, label) in self.escaped_labels.iter().enumerate() {
             if (mask >> col) & 1 == 1 {
                 if !first {
-                    buf.push(';');
+                    buf.push(b';');
                 }
-                buf.push_str(label);
-                buf.push(':');
+                buf.extend_from_slice(label.as_bytes());
+                buf.push(b':');
                 push_escaped(buf, values[col]);
                 first = false;
             }
@@ -246,20 +241,30 @@ impl KeySchema {
     }
 }
 
-/// Writes the key a universal-sketch cell counts for the value `value` of the
-/// subpopulation `subkey` (§5's `(Q_i, m_j)`): the subkey's length as a
-/// little-endian `u32`, the subkey, a tag naming the value's variant and the
-/// value's little-endian bytes. The length prefix makes `[len, subkey]` a
-/// prefix exactly the keys of that subpopulation share. `Str` and `String`
-/// share a tag, and `isize`/`usize` are widened to 64 bits, so the encoding
-/// does not depend on the platform.
-/// A `(Q, m)` key, or a grid's row keys for one, held inline: an update
-/// builds one per subkey, and a heap allocation per record would cost more
-/// than the hashing it feeds.
+/// A `(Q, m)` key's value tail, or a grid's row keys for one, held inline: an
+/// update builds them per record or per subkey, and a heap allocation each
+/// would cost more than the hashing it feeds.
 type PairKey = SmallVec<[u8; 256]>;
 
-fn cell_key_into(subkey: &str, value: &DataInput, out: &mut PairKey) {
+/// The seed index of the one 128-bit hash a Count-Min or Count Sketch cell's
+/// `(Q, m)` pair is hashed with ([`PairHashSplit`]).
+const PAIR_HASH_SEED_INDEX: usize = 0;
+
+/// Writes the key a cell counts for the value `value` of the subpopulation
+/// `subkey` (§5's `(Q_i, m_j)`): the subkey's length as a little-endian
+/// `u32`, the subkey, a tag naming the value's variant and the value's
+/// little-endian bytes. The length prefix makes `[len, subkey]` a prefix
+/// exactly the keys of that subpopulation share.
+fn cell_key_into(subkey: &[u8], value: &DataInput, out: &mut PairKey) {
     subkey_prefix_into(subkey, out);
+    value_tail_into(value, out);
+}
+
+/// Appends the tail of a `(Q, m)` key, the tag naming the value's variant and
+/// the value's little-endian bytes. `Str` and `String` share a tag, and
+/// `isize`/`usize` are widened to 64 bits, so the encoding does not depend on
+/// the platform. An update writes it once per record, for every subkey.
+fn value_tail_into(value: &DataInput, out: &mut PairKey) {
     macro_rules! tagged {
         ($tag:expr, $bytes:expr) => {{
             out.push($tag);
@@ -289,14 +294,15 @@ fn cell_key_into(subkey: &str, value: &DataInput, out: &mut PairKey) {
 
 /// Writes the prefix every `(Q, m)` key of the subpopulation `subkey` starts
 /// with: the subkey's length as a little-endian `u32`, then the subkey.
-fn subkey_prefix_into(subkey: &str, out: &mut PairKey) {
+fn subkey_prefix_into(subkey: &[u8], out: &mut PairKey) {
     out.clear();
     out.extend_from_slice(&(subkey.len() as u32).to_le_bytes());
-    out.extend_from_slice(subkey.as_bytes());
+    out.extend_from_slice(subkey);
 }
 
 /// How a Count-Min or Count Sketch cell's `(Q, m)` pair hash is cut into
-/// one hash per Hydra row, worked out once per grid: every cell has the
+/// one hash per Hydra row, worked out once per grid (`Hydra::pair_split`,
+/// set when the grid is built or decoded): every cell has the
 /// prototype's shape.
 ///
 /// Following the paper's §5 ("One Large Hash per (Q_i, m_j) Pair"), the
@@ -312,7 +318,7 @@ fn subkey_prefix_into(subkey: &str, out: &mut PairKey) {
 /// removes such a collision. A grid needing more than 128 bits hashes the
 /// pair again with a 4-byte word index (from 1) appended for each further
 /// 128 bits; a cell row's column bits never straddle two words.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PairHashSplit {
     cell_rows: usize,
     /// `⌈log2 cols⌉`, the column bits of one cell row.
@@ -348,28 +354,37 @@ impl PairHashSplit {
         self.cell_rows as u32 * self.col_bits + self.sign_bits
     }
 
-    /// Whether `rows` Hydra rows fit one 128-bit hash and a 64-bit layout,
+    /// Whether `rows` Hydra rows fit one 128-bit hash and a packed layout,
     /// so [`Self::row_hash`] can cut each row's word directly.
     fn fits_one_word(&self, rows: usize) -> bool {
-        self.layout == MatrixHashLayout::Packed64 && rows as u32 * self.bits_per_row() <= u128::BITS
+        self.layout != MatrixHashLayout::Rows && rows as u32 * self.bits_per_row() <= u128::BITS
     }
 
     /// Row `row`'s hash cut from the pair's 128-bit hash `word`, when
     /// [`Self::fits_one_word`]: the substring is already the cell's columns,
-    /// low, and its signs, which `reverse_bits` moves to bits `63 − j`.
+    /// low, and its signs, which `reverse_bits` moves to the top bits
+    /// (`63 − j` packed in 64 bits, `127 − j` in 128).
     #[inline]
     fn row_hash(&self, word: u128, row: usize) -> MatrixHash {
         let cols_width = self.cell_rows as u32 * self.col_bits;
-        let substring = (word >> (row as u32 * self.bits_per_row())) as u64;
-        let cols = substring & ((1u64 << cols_width) - 1);
-        let signs = (substring >> cols_width) & ((1u64 << self.sign_bits) - 1);
-        MatrixHash::Packed64(cols | signs.reverse_bits())
+        let substring = word >> (row as u32 * self.bits_per_row());
+        if self.layout == MatrixHashLayout::Packed64 {
+            // A 64-bit layout's substring fits 64 bits: stay in `u64`.
+            let substring = substring as u64;
+            let cols = substring & ((1u64 << cols_width) - 1);
+            let signs = (substring >> cols_width) & ((1u64 << self.sign_bits) - 1);
+            MatrixHash::Packed64(cols | signs.reverse_bits())
+        } else {
+            let cols = substring & ((1u128 << cols_width) - 1);
+            let signs = (substring >> cols_width) & ((1u128 << self.sign_bits) - 1);
+            MatrixHash::Packed128(cols | signs.reverse_bits())
+        }
     }
 
     /// Every row's hash of `pair`, written to `out`, for any shape: the
     /// substrings read as a bit stream.
     fn row_hashes(&self, pair: &[u8], rows: usize, out: &mut Vec<MatrixHash>) {
-        let mut word = hash128_seeded(0, &DataInput::Bytes(pair));
+        let mut word = hash128_seeded(PAIR_HASH_SEED_INDEX, &DataInput::Bytes(pair));
         let mut left = u128::BITS;
         let mut next_word = 1u32;
         let mut extended = Vec::new();
@@ -379,7 +394,7 @@ impl PairHashSplit {
                 extended.clear();
                 extended.extend_from_slice(pair);
                 extended.extend_from_slice(&next_word.to_le_bytes());
-                word = hash128_seeded(0, &DataInput::Bytes(&extended));
+                word = hash128_seeded(PAIR_HASH_SEED_INDEX, &DataInput::Bytes(&extended));
                 left = u128::BITS;
                 next_word += 1;
             }
@@ -505,6 +520,10 @@ pub struct Hydra {
     /// them; false for other counters. Fixed once cells hold data, since a
     /// cell cannot mix the two layouts.
     one_layer_update: bool,
+    /// How a Count-Min or Count Sketch cell's pair hash is cut per row,
+    /// worked out from `prototype` when the grid is built or decoded; `None`
+    /// for other cells.
+    pair_split: Option<PairHashSplit>,
 }
 
 impl Hydra {
@@ -525,16 +544,37 @@ impl Hydra {
         let labels: Vec<String> = schema.into_iter().map(Into::into).collect();
         let schema = KeySchema::try_from(labels)?;
         let one_layer_update = matches!(prototype, HydraCounter::UnivMon(_));
-        let mut h = Hydra {
+        let mut cells = Vector2D::unfilled(rows, cols);
+        cells.fill(prototype.clone());
+        Ok(Hydra::from_parts(
             rows,
             cols,
-            cells: Vector2D::unfilled(rows, cols),
-            prototype: prototype.clone(),
+            cells,
+            prototype,
             schema,
             one_layer_update,
-        };
-        h.cells.fill(prototype);
-        Ok(h)
+        ))
+    }
+
+    /// A grid from its parts, the pair-hash split worked out from
+    /// `prototype` once here, for construction and decode alike.
+    fn from_parts(
+        rows: usize,
+        cols: usize,
+        cells: Vector2D<HydraCounter>,
+        prototype: HydraCounter,
+        schema: KeySchema,
+        one_layer_update: bool,
+    ) -> Self {
+        Hydra {
+            rows,
+            cols,
+            cells,
+            pair_split: PairHashSplit::new(&prototype),
+            prototype,
+            schema,
+            one_layer_update,
+        }
     }
 
     /// Makes UnivMon cells take the standard update instead of the default
@@ -580,12 +620,19 @@ impl Hydra {
     ) -> Result<(), String> {
         self.schema.check_arity(key.len())?;
 
-        // Reuse a single buffer to minimize allocations
-        let mut buffer = String::with_capacity(self.schema.encoded_capacity(key));
         let keyed_by_pair = self.counts_pairs();
-        let split = PairHashSplit::new(&self.prototype);
+        let split = self.pair_split;
         let one_word = split.is_some_and(|split| split.fits_one_word(self.rows));
-        let mut cell_key = PairKey::new();
+        // The value's part of every `(Q, m)` key, written once per record.
+        let mut value_tail = PairKey::new();
+        if keyed_by_pair {
+            value_tail_into(value, &mut value_tail);
+        }
+        // `[subkey length, subkey, value tail]`: the subkey is encoded once,
+        // straight after a 4-byte slot its length is written into. A plain
+        // `Vec`, allocated once per record: byte-by-byte encoding into an
+        // inline buffer costs more than the allocation.
+        let mut cell_key = Vec::with_capacity(256);
         let mut row_keys = PairKey::new();
         let mut row_hashes = Vec::new();
         let one_layer = self.one_layer_update;
@@ -597,21 +644,26 @@ impl Hydra {
         };
 
         for mask in 1u32..(1u32 << key.len()) {
-            self.schema.encode_subkey_into(key, mask, &mut buffer);
-
-            // Insert immediately instead of collecting all combinations first
-            // Use Str(&str) variant to avoid cloning the buffer
+            cell_key.clear();
+            cell_key.extend_from_slice(&[0; size_of::<u32>()]);
+            self.schema.encode_subkey_into(key, mask, &mut cell_key);
+            let subkey_len = cell_key.len() - size_of::<u32>();
+            // The grid hash of the subkey alone (a `Bytes` input hashes its
+            // bytes as a `Str` of them would).
             let hash = hash_for_matrix_seeded(
                 HYDRA_SEED_INDEX,
                 self.rows,
                 self.cols,
-                &DataInput::Str(&buffer),
+                &DataInput::Bytes(&cell_key[size_of::<u32>()..]),
             );
+            if keyed_by_pair {
+                cell_key[..size_of::<u32>()].copy_from_slice(&(subkey_len as u32).to_le_bytes());
+                cell_key.extend_from_slice(&value_tail);
+            }
             if let Some(split) = split {
-                cell_key_into(&buffer, value, &mut cell_key);
                 let weight = count.unwrap_or(1);
                 if one_word {
-                    let word = hash128_seeded(0, &DataInput::Bytes(&cell_key));
+                    let word = hash128_seeded(PAIR_HASH_SEED_INDEX, &DataInput::Bytes(&cell_key));
                     self.cells.fast_insert(
                         |cell, _, row| add_to_matrix_cell(cell, &split.row_hash(word, row), weight),
                         (),
@@ -626,7 +678,6 @@ impl Hydra {
                     );
                 }
             } else if keyed_by_pair {
-                cell_key_into(&buffer, value, &mut cell_key);
                 row_keys_into(&cell_key, self.rows, &mut row_keys);
                 let rows = self.rows;
                 self.cells.fast_insert(
@@ -696,7 +747,7 @@ impl Hydra {
         if let HydraQuery::Frequency(value) = query {
             let mut cell_key = PairKey::new();
             cell_key_into(&subkey, value, &mut cell_key);
-            if let Some(split) = PairHashSplit::new(&self.prototype) {
+            if let Some(split) = self.pair_split {
                 let mut row_hashes = Vec::with_capacity(self.rows);
                 split.row_hashes(&cell_key, self.rows, &mut row_hashes);
                 return Ok(self.cells.fast_query_median_with_key(
@@ -881,17 +932,17 @@ impl Hydra {
     }
 
     /// The encoded subkey of a positional query key and its grid hash.
-    fn subkey_hash(&self, key: &[Option<&str>]) -> Result<(String, MatrixHash), String> {
+    fn subkey_hash(&self, key: &[Option<&str>]) -> Result<(Vec<u8>, MatrixHash), String> {
         let (mask, values) = self.schema.resolve_query(key)?;
-        let mut buffer = String::with_capacity(self.schema.encoded_capacity(&values));
-        self.schema.encode_subkey_into(&values, mask, &mut buffer);
+        let mut subkey = Vec::new();
+        self.schema.encode_subkey_into(&values, mask, &mut subkey);
         let hash = hash_for_matrix_seeded(
             HYDRA_SEED_INDEX,
             self.rows,
             self.cols,
-            &DataInput::Str(&buffer),
+            &DataInput::Bytes(&subkey),
         );
-        Ok((buffer, hash))
+        Ok((subkey, hash))
     }
 
     /// Bytes this Hydra holds: the struct, its cells
@@ -1407,61 +1458,54 @@ mod tests {
         ))
     }
 
+    /// The subkey `schema` encodes for `values` under `mask`, as text.
+    fn encoded(schema: &KeySchema, values: &[&str], mask: u32) -> String {
+        let mut buf = Vec::new();
+        schema.encode_subkey_into(values, mask, &mut buf);
+        String::from_utf8(buf).expect("subkeys are UTF-8")
+    }
+
     #[test]
     fn key_schema_encoding_names_its_columns() {
         let s3 = KeySchema::try_from(vec!["a".to_string(), "b".to_string(), "c".to_string()])
             .expect("valid schema");
         let s2 = KeySchema::try_from(vec!["x".to_string(), "y".to_string()]).expect("valid schema");
 
-        let mut buf = String::new();
-
         // The column is named in the subkey, so the same value in two different
         // columns can never share a cell.
-        s3.encode_subkey_into(&["p", "q", "r"], 0b001, &mut buf);
-        assert_eq!(buf, "a:p");
-        s3.encode_subkey_into(&["p", "q", "r"], 0b010, &mut buf);
-        assert_eq!(buf, "b:q");
-        s3.encode_subkey_into(&["p", "q", "r"], 0b101, &mut buf);
-        assert_eq!(buf, "a:p;c:r");
+        assert_eq!(encoded(&s3, &["p", "q", "r"], 0b001), "a:p");
+        assert_eq!(encoded(&s3, &["p", "q", "r"], 0b010), "b:q");
+        assert_eq!(encoded(&s3, &["p", "q", "r"], 0b101), "a:p;c:r");
 
         // Arity ambiguity: the {a,c} projection of a 3-column row no longer
         // aliases the full key of a 2-column row over the same values.
-        let mut wide = String::new();
-        s3.encode_subkey_into(&["p", "q", "r"], 0b101, &mut wide);
-        let mut narrow = String::new();
-        s2.encode_subkey_into(&["p", "r"], 0b11, &mut narrow);
+        let wide = encoded(&s3, &["p", "q", "r"], 0b101);
+        let narrow = encoded(&s2, &["p", "r"], 0b11);
         assert_ne!(wide, narrow);
 
         // Separators inside values stay unambiguous.
-        let mut first = String::new();
-        s2.encode_subkey_into(&["x;y", "z"], 0b11, &mut first);
-        let mut second = String::new();
-        s2.encode_subkey_into(&["x", "y;z"], 0b11, &mut second);
+        let first = encoded(&s2, &["x;y", "z"], 0b11);
+        let second = encoded(&s2, &["x", "y;z"], 0b11);
         assert_eq!(first, "x:x\\;y;y:z");
         assert_eq!(second, "x:x;y:y\\;z");
         assert_ne!(first, second);
 
         // Colons and backslashes are escaped too.
-        let mut colon = String::new();
-        s2.encode_subkey_into(&["a:b", "c"], 0b11, &mut colon);
+        let colon = encoded(&s2, &["a:b", "c"], 0b11);
         assert_eq!(colon, "x:a\\:b;y:c");
-        let mut backslash = String::new();
-        s2.encode_subkey_into(&["a\\b", "c"], 0b11, &mut backslash);
+        let backslash = encoded(&s2, &["a\\b", "c"], 0b11);
         assert_eq!(backslash, "x:a\\\\b;y:c");
 
         // Labels are escaped at construction.
         let odd =
             KeySchema::try_from(vec!["a;b".to_string(), "c:d".to_string()]).expect("valid schema");
-        let mut odd_buf = String::new();
-        odd.encode_subkey_into(&["p", "q"], 0b11, &mut odd_buf);
+        let odd_buf = encoded(&odd, &["p", "q"], 0b11);
         assert_eq!(odd_buf, "a\\;b:p;c\\:d:q");
 
         // An empty value is legal and distinct from an unconstrained column.
-        let mut empty = String::new();
-        s2.encode_subkey_into(&["", "c"], 0b11, &mut empty);
+        let empty = encoded(&s2, &["", "c"], 0b11);
         assert_eq!(empty, "x:;y:c");
-        let mut unconstrained = String::new();
-        s2.encode_subkey_into(&["", "c"], 0b10, &mut unconstrained);
+        let unconstrained = encoded(&s2, &["", "c"], 0b10);
         assert_eq!(unconstrained, "y:c");
         assert_ne!(empty, unconstrained);
     }
@@ -2757,10 +2801,10 @@ mod pair_key_tests {
             assert!(split.fits_one_word(rows), "{cell} over {rows} rows");
             for m in 0..50u64 {
                 let mut pair = PairKey::new();
-                cell_key_into("g:x", &DataInput::U64(m), &mut pair);
+                cell_key_into(b"g:x", &DataInput::U64(m), &mut pair);
                 let mut general = Vec::new();
                 split.row_hashes(&pair, rows, &mut general);
-                let word = hash128_seeded(0, &DataInput::Bytes(&pair));
+                let word = hash128_seeded(PAIR_HASH_SEED_INDEX, &DataInput::Bytes(&pair));
                 for (row, hash) in general.iter().enumerate() {
                     assert_eq!(
                         format!("{:?}", split.row_hash(word, row)),
@@ -2789,7 +2833,7 @@ mod pair_key_tests {
             assert!(split.fits_one_word(1), "{cell}: one row of 80 or 88 bits");
             for m in 0..50u64 {
                 let mut pair = PairKey::new();
-                cell_key_into("g:x", &DataInput::U64(m), &mut pair);
+                cell_key_into(b"g:x", &DataInput::U64(m), &mut pair);
                 let mut general = Vec::new();
                 split.row_hashes(&pair, 1, &mut general);
                 let fast = split.row_hash(
@@ -2843,7 +2887,7 @@ mod pair_key_tests {
         );
         assert_eq!((cm.bits_per_row(), cs.bits_per_row()), (30, 33));
         assert!(cm.fits_one_word(4) && !cs.fits_one_word(4) && cs.fits_one_word(3));
-        let word = hash128_seeded(0, &DataInput::Bytes(b"pair"));
+        let word = hash128_seeded(PAIR_HASH_SEED_INDEX, &DataInput::Bytes(b"pair"));
         for row in 0..4 {
             let MatrixHash::Packed64(packed) = cm.row_hash(word, row) else {
                 panic!("3 x 1024 cells pack into 64 bits");

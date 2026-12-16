@@ -69,6 +69,10 @@ removes a colliding subpopulation:
   hash are independent enough. A grid needing more than 128 bits hashes the
   pair again with the word index (`u32`, little-endian, from 1) appended for
   each further 128 bits; a cell row's column bits never straddle two words.
+  The cut is worked out once per grid, when it is built or decoded.
+  `cargo run --release --example hydra_update_cost` measures the update cost
+  per cell update (best of 5 runs) for Count-Min, Count Sketch and UnivMon
+  cells on a fixed workload, on any version of the crate.
 - UnivMon cells keep their keys in heaps and re-hash them at query time, so
   row `i`'s cell counts the pair followed by `i` (`u32`, little-endian). Each
   heap key is therefore the pair plus 4 bytes; `query_top_k` strips the
