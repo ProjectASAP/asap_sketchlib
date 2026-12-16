@@ -135,7 +135,12 @@ fn median_bound(
     let cell = params.cell.cell();
     let inner = |delta| cell.error(statistic, &data.cell, delta);
     let own = p_med(params.rows, row_failure(params));
-    let (bound, total) = split_delta(own, params.rows as f64, delta, inner)?;
+    // The inner bounds each row's cell relies on.
+    let inner_per_row = match (&params.cell, statistic) {
+        (HydraCell::UnivMon(p), StatisticKind::FrequencyL2) => l2_strata(params, p),
+        _ => 1.0,
+    };
+    let (bound, total) = split_delta(own, params.rows as f64 * inner_per_row, delta, inner)?;
     Some(ErrorBound {
         metric,
         epsilon: epsilon(bound.epsilon)?,
@@ -182,6 +187,18 @@ fn univmon_pair_error(
         delta: Some(total),
         contract,
     })
+}
+
+/// The inner L2 bounds each row's UnivMon cell relies on: one under the
+/// standard update, which reads layer 0's Count Sketch; `L` under the
+/// one-layer update, whose L2 sums the `L` strata's estimates, each failing
+/// on its own (`docs/api/api_univmon.md`).
+fn l2_strata(params: &HydraParams, cell: &UnivMonParams) -> f64 {
+    if params.standard_update {
+        1.0
+    } else {
+        cell.layers as f64
+    }
 }
 
 /// `C_total`: the most ops one cell's group total costs, a Count-Min row-0
@@ -259,7 +276,18 @@ impl SketchAnalytics for Hydra {
                     .map_or(p.heap_size, |distinct| p.heap_size.min(distinct as usize));
                 let candidates = (params.rows * p.layers * heap) as f64;
                 let per_candidate = d * (1.0 + est_count_sketch(p.rows)) + 2.0 * d + sort_ops(d);
-                return Some(candidates * (1.0 + per_candidate));
+                // and the candidates sorted by estimate at the end.
+                return Some(candidates * (1.0 + per_candidate) + sort_ops(candidates));
+            }
+            // The one-layer update reads its sampled layers through a
+            // query-time rebuild of the strata.
+            (
+                HydraCell::UnivMon(p),
+                StatisticKind::FrequencyEntropy
+                | StatisticKind::FrequencyL2
+                | StatisticKind::Distinct,
+            ) if !params.standard_update => {
+                super::univmon::one_layer_query_ops(statistic, p, &data.cell.flow)?
             }
             (HydraCell::UnivMon(_), StatisticKind::FrequencyEntropy)
             | (HydraCell::UnivMon(_), StatisticKind::Total)
@@ -360,7 +388,8 @@ impl SketchAnalytics for Hydra {
                     |inner| Some(inner + (1.0 + inner) * collided),
                 )
             }
-            (HydraCell::UnivMon(_), StatisticKind::Distinct) => {
+            // UnivMon's distinct-count proof covers the standard update only.
+            (HydraCell::UnivMon(_), StatisticKind::Distinct) if params.standard_update => {
                 let collided = share * data.n? as f64 / data.group_distinct?.max(1) as f64;
                 median_bound(
                     statistic,
@@ -390,7 +419,8 @@ impl SketchAnalytics for Hydra {
         let rows = (1..=99)
             .step_by(2)
             .find(|&d| p_med(d, 0.25) <= delta / 2.0)?;
-        let inner_delta = delta / (2.0 * rows as f64);
+        let mut inner_delta = delta / (2.0 * rows as f64);
+        let mut standard_update = false;
         let arity = data.arity.unwrap_or(1);
         let cell = match statistic {
             StatisticKind::ItemFrequency => {
@@ -411,12 +441,29 @@ impl SketchAnalytics for Hydra {
                 )?)
             }
             StatisticKind::FrequencyL2 => {
-                HydraCell::UnivMon(<crate::UnivMon as SketchAnalytics>::params_for(
-                    statistic,
-                    inner_epsilon,
-                    inner_delta,
-                    &data.cell.flow,
-                )?)
+                let sized = |delta| {
+                    <crate::UnivMon as SketchAnalytics>::params_for(
+                        statistic,
+                        inner_epsilon,
+                        delta,
+                        &data.cell.flow,
+                    )
+                };
+                // The default one-layer update's rows each rely on `L`
+                // strata, so its cells get `δ/L` each; when no cell meets
+                // that, the grid is sized for the standard update, whose
+                // rows rely on one.
+                let layers = sized(inner_delta)?.layers as f64;
+                match sized(inner_delta / layers) {
+                    Some(cell) => {
+                        inner_delta /= layers;
+                        HydraCell::UnivMon(cell)
+                    }
+                    None => {
+                        standard_update = true;
+                        HydraCell::UnivMon(sized(inner_delta)?)
+                    }
+                }
             }
             _ => return None,
         };
@@ -443,7 +490,7 @@ impl SketchAnalytics for Hydra {
             cols: (cols as usize).next_power_of_two(),
             arity,
             cell,
-            standard_update: false,
+            standard_update,
         })
     }
 }

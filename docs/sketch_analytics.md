@@ -755,8 +755,8 @@ A query takes the median over rows, which fails with probability `P_med(d, q·w/
 | Kll Quantile | `Rank`, `ε = 4N(2^a − 1)/(w·N_Q) + ε_in` | `P_med(d, q·w/4) + d·δ_in` | `hydra_kll_cell_mixture_rank_median_binomial_v1` |
 | Kll Rank, from `query_cdf` | `Absolute`, the same `ε` on the rank scaled to [0, 1] | `P_med(d, q·w/4) + d·δ_in` | `hydra_kll_cell_mixture_rank_median_binomial_v1` |
 | UnivMon Total | `Absolute(L1)`, `ε = 4(2^a − 1)/w` | `P_med(d, q·w/4)` | `hydra_univmon_total_markov_median_binomial_v1` |
-| UnivMon FrequencyL2 | `Relative`, `ε = ε_in + (1 + ε_in)·4N(2^a − 1)/(w·‖f_Q‖₂)` | `P_med(d, q·w/4) + d·δ_in` | `hydra_univmon_l2_collision_median_binomial_v1` |
-| UnivMon Distinct | `Relative`, `ε = ε_in + (1 + ε_in)·4n(2^a − 1)/(w·D_Q)` | `P_med(d, q·w/4) + d·δ_in` | `hydra_univmon_distinct_collision_median_binomial_v1` |
+| UnivMon FrequencyL2 | `Relative`, `ε = ε_in + (1 + ε_in)·4N(2^a − 1)/(w·‖f_Q‖₂)` | `P_med(d, q·w/4) + d·δ_in`, and `+ d·L·δ_in` under the one-layer update | `hydra_univmon_l2_collision_median_binomial_v1` |
+| UnivMon Distinct, standard update only | `Relative`, `ε = ε_in + (1 + ε_in)·4n(2^a − 1)/(w·D_Q)` | `P_med(d, q·w/4) + d·δ_in` | `hydra_univmon_distinct_collision_median_binomial_v1` |
 | UnivMon ItemFrequency, of the `(Q, m)` pair | `Absolute(L1)`, `ε = ε_CS·(1 + 4(2^a − 1)/w)` | `P_med(d, q·w/4) + d·δ_CS` | `hydra_univmon_pair_count_sketch_markov_median_binomial_v1` |
 | UnivMon TopK, each reported count | as ItemFrequency, over the `D` pairs a cell holds (`cell.flow.distinct`) | `P_med(d, q·w/4) + d·D·δ_CS` | `hydra_univmon_pair_count_sketch_top_k_union_v1` |
 | HyperLogLog Distinct, Kll group total, UnivMon FrequencyEntropy | none | | |
@@ -764,9 +764,11 @@ A query takes the median over rows, which fails with probability `P_med(d, q·w/
 - A UnivMon Distinct cell counts colliding updates, not their weight, so its term uses `n`.
 - A UnivMon ItemFrequency reads the pair's Count Sketch, layer 0's in the standard update and the pair's stratum's in the one-layer update, with `ε_CS = √(q_CS/β)` over its `d_CS × w_CS` rows (`count_sketch_error`). It errs by at most `ε_CS·‖f‖₂ ≤ ε_CS·‖f‖₁` of the cell, and the cell holds at most `N_Q + 4N(2^a − 1)/w ≤ N(1 + 4(2^a − 1)/w)`; colliding subpopulations add no count of `m` itself. With few Hydra rows `P_med(d, 1/4)` alone can exceed the default `δ`, and then no bound is given at it.
 - A UnivMon TopK needs `cell.flow.distinct`.
+- The UnivMon readouts follow `HydraParams::standard_update`. Under the default one-layer update (false) a cell's L2 sums its `L` strata's F2 estimates, each failing on its own, so the inner failure is counted `d·L` times; Distinct has no bound, since UnivMon's distinct-count proof covers the standard update only.
 - A HyperLogLog cell's `Ertl` bound is a standard error with no `δ`, and the collision term holds only with probability `1 − P_med(d, q·w/4)`, so no one `(ε, δ)` states both.
 - Hydra never merges its own cells, so Kll cells keep their bound.
 - `params_for` sizes ItemFrequency with Count-Min cells, Quantile and Rank with Kll and FrequencyL2 with UnivMon, for the arity in `HydraData::arity`, 1 when unknown.
+  FrequencyL2 is sized for the default one-layer update, its cells at `δ_in/L`, when a cell meets that, and otherwise for the standard update (`standard_update: true` in the returned parameters).
   It gives half of `ε` to collisions, `ε_in = (ε/2)/(1 + ε/2)` to the cells, and splits `δ` the same way.
   It sets `w` to the smallest power of two that keeps the collision term at most `ε/2`, `d` to the smallest odd depth with `P_med(d, 1/4) ≤ δ/2`, and the cells to the inner `params_for(ε_in, δ/(2d))`.
 - Memory: `size_of::<Hydra>() + d·w·size_of::<HydraCounter>() + (d·w + 1)·(mem_in − size_of::<Inner>()) + 2a·size_of::<String>() + 2·label bytes`, where the label bytes include escapes, exact for Count-Min cells when no label needs escaping.
@@ -776,7 +778,8 @@ A query takes the median over rows, which fails with probability `P_med(d, q·w/
 - An update computes `(2^a − 1)` grid hashes, `d` each when the slices do not fit, plus the cells' own hashes, since each cell hashes the value again.
 - A query probes the prototype cell, reads one cell per row into a buffer and takes the median, `(d + 1)·Q_in + 2d + d·lg d`.
   A UnivMon ItemFrequency's `Q_in` is one Count Sketch estimate and the stratum lookup, `1 + est_CS(d_CS)`.
-  A UnivMon TopK scans every layer's heap of every row's cell, `C = d·L·min(k, D)` candidates, and estimates each, `C·(1 + d·(1 + est_CS(d_CS)) + 2d + d·lg d)`.
+  A UnivMon TopK scans every layer's heap of every row's cell, `C = d·L·min(k, D)` candidates with `k` the cell's `heap_size` and `D` its `cell.flow.distinct`, estimates each and sorts them, `C·(1 + d·(1 + est_CS(d_CS)) + 2d + d·lg d) + C·lg C`.
+  Under the one-layer update a UnivMon FrequencyL2 reads its `L` strata, `L·Q_in`, and Distinct and FrequencyEntropy first rebuild the sampled layers from the strata, `Q_in + L·(min(k, D)·(2 + est_CS(d_CS)) + 2·min(k, D)·lg(2·min(k, D)))`.
   A Kll Rank builds the cell's CDF, so its `Q_in` is the Kll Quantile's.
 - A group total reads one cell per row and sums each cell's mass, `d + (d + 1)·T`, with `T = w_in` for a Count-Min cell's row 0 and `T = 2L̂` for a Kll cell's levels.
 - A merge reads both grids and merges every cell, `d·w·(2 + M_in)`, and merging two Hydras with Kll cells gives those readouts no bound.
