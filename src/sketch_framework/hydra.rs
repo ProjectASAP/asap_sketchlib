@@ -525,13 +525,13 @@ impl Hydra {
             }))
     }
 
-    /// A G-sum of a subpopulation read from its own heap keys, `key` as for
-    /// [`query_key`](Hydra::query_key): `L1Norm`, `L2Norm`, `Cardinality` or
-    /// `Entropy`, UnivMon cells only, median over rows.
+    /// `L1Norm`, `L2Norm`, `Cardinality` or `Entropy` of a subpopulation read
+    /// from its own heap keys, `key` as for [`query_key`](Hydra::query_key),
+    /// UnivMon cells only, median over rows.
     ///
     /// Each cell runs UnivMon's recurrence on the heap keys of that
-    /// subpopulation alone (`UnivMon::estimate_g_sum_of_keys`),
-    /// so colliding subpopulations add nothing. **No guarantee:** the heaps
+    /// subpopulation alone, so colliding subpopulations add nothing.
+    /// **No guarantee:** the heaps
     /// are shared by every subpopulation of the cell, and the keys they
     /// evicted are missing, so the estimate can under-count. For a bound
     /// use [`query_key`](Hydra::query_key), the whole-cell G-sum of Theorem 2.

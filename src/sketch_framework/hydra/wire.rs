@@ -1328,6 +1328,25 @@ mod tests {
         meta.cell_one_layer_update = true;
         let relabelled = envelope::encode(kind, &rmp_serde::to_vec_named(&meta).unwrap(), payload);
         assert!(Hydra::from_asapv1(&relabelled).is_err());
+
+        // And the reverse: a standard grid over one-layer cells.
+        let mut one_layer = grid(HydraCounter::UnivMon(UnivMon::new(4, 2, 16, 3)));
+        feed(&mut one_layer, (0..40u64).map(|i| DataInput::U64(i % 7)));
+        let bytes = one_layer.to_asapv1().expect("serialize");
+        one_layer.one_layer_update = false;
+        assert!(
+            one_layer.to_asapv1().is_err(),
+            "standard grid over one-layer cells"
+        );
+        let (kind, metadata, payload) = envelope::split(&bytes).expect("split");
+        let mut meta: HydraUnivMonMetadata = from_slice(metadata).expect("metadata");
+        assert!(
+            meta.cell_one_layer_update,
+            "a one-layer grid carries the flag"
+        );
+        meta.cell_one_layer_update = false;
+        let relabelled = envelope::encode(kind, &rmp_serde::to_vec_named(&meta).unwrap(), payload);
+        assert!(Hydra::from_asapv1(&relabelled).is_err());
     }
 
     /// A grid written before cells counted `(Q, m)` pairs, here string keys
@@ -1336,10 +1355,45 @@ mod tests {
     /// encoded: its cells mix key variants.
     #[test]
     fn an_old_bare_key_grid_reads_but_does_not_reencode_after_an_update() {
-        let old = Hydra::from_asapv1(&string_keyed_univmon_grid().to_asapv1().unwrap())
-            .expect("old payloads decode");
+        let written = string_keyed_univmon_grid();
+        let old = Hydra::from_asapv1(&written.to_asapv1().unwrap()).expect("old payloads decode");
         let probe = [Some("x"), None];
-        assert!(old.query_key(&probe, &HydraQuery::L1Norm).is_ok());
+        // The whole-cell G-sums are the grid's own: equal to the grid as it
+        // was written, and L1 the median of its cells' exact totals.
+        for query in [
+            HydraQuery::L1Norm,
+            HydraQuery::L2Norm,
+            HydraQuery::Cardinality,
+        ] {
+            assert_eq!(
+                old.query_key(&probe, &query).unwrap(),
+                written.query_key(&probe, &query).unwrap(),
+                "{query}"
+            );
+        }
+        let (_, hash) = old.subkey_hash(&probe).unwrap();
+        let mut totals: Vec<f64> = (0..old.rows)
+            .map(|row| {
+                let col = old.cells.col_for_row(&hash, row);
+                old.cells[row][col].query(&HydraQuery::L1Norm).unwrap()
+            })
+            .collect();
+        totals.sort_by(f64::total_cmp);
+        assert_eq!(
+            old.query_key(&probe, &HydraQuery::L1Norm).unwrap(),
+            totals[old.rows / 2]
+        );
+        assert!(
+            totals[old.rows / 2] > 0.0,
+            "the probe reads cells holding data"
+        );
+        // No cell holds a `(Q, m)` key: top-k finds nothing, and a value the
+        // cells hold under its bare key reads about 0.
+        assert!(old.query_top_k(&probe, 4).unwrap().is_empty());
+        let frequency = old
+            .query_frequency(&probe, &DataInput::Str("alpha"))
+            .unwrap();
+        assert!(frequency.abs() < 1.0, "frequency {frequency}");
         let mut updated = old.clone();
         updated
             .update(&["x", "y"], &DataInput::Str("alpha"), None)
