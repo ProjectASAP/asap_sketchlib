@@ -2663,6 +2663,89 @@ mod pair_key_tests {
         }
     }
 
+    /// The fast path, which cuts each row's word straight from the pair's
+    /// 128-bit hash, gives every row the same hash as the general bit-stream
+    /// path, for Count-Min and Count Sketch cells, power-of-two and other
+    /// widths.
+    #[test]
+    fn pair_hash_split_fast_path_matches_the_bit_stream() {
+        let cases = [
+            (
+                HydraCounter::CountMinSketch(
+                    CountMinSketch::<Vector2D<i32>, FastPath>::with_dimensions(3, 1024),
+                ),
+                4,
+            ),
+            (
+                HydraCounter::CountSketch(CountSketch::<Vector2D<i32>, FastPath>::with_dimensions(
+                    3, 1024,
+                )),
+                3,
+            ),
+            (
+                HydraCounter::CountMinSketch(
+                    CountMinSketch::<Vector2D<i32>, FastPath>::with_dimensions(2, 100),
+                ),
+                7,
+            ),
+            (
+                HydraCounter::CountSketch(CountSketch::<Vector2D<i32>, FastPath>::with_dimensions(
+                    4, 64,
+                )),
+                4,
+            ),
+        ];
+        for (cell, rows) in cases {
+            let split = PairHashSplit::new(&cell).expect("matrix cell");
+            assert!(split.fits_one_word(rows), "{cell} over {rows} rows");
+            for m in 0..50u64 {
+                let mut pair = Vec::new();
+                cell_key_into("g:x", &DataInput::U64(m), &mut pair);
+                let mut general = Vec::new();
+                split.row_hashes(&pair, rows, &mut general);
+                let word = hash128_seeded(0, &DataInput::Bytes(&pair));
+                for (row, hash) in general.iter().enumerate() {
+                    assert_eq!(
+                        format!("{:?}", split.row_hash(word, row)),
+                        format!("{hash:?}"),
+                        "{cell}, row {row}, item {m}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Count-Min cells never read a sign bit, so their rows take only column
+    /// bits: 30 per row for 3 × 1024 cells, so 4 rows fit one 128-bit hash,
+    /// where Count Sketch rows take 33 bits and only 3 fit.
+    #[test]
+    fn count_min_rows_take_no_sign_bits() {
+        let cm = HydraCounter::CountMinSketch(
+            CountMinSketch::<Vector2D<i32>, FastPath>::with_dimensions(3, 1024),
+        );
+        let cs = HydraCounter::CountSketch(
+            CountSketch::<Vector2D<i32>, FastPath>::with_dimensions(3, 1024),
+        );
+        let (cm, cs) = (
+            PairHashSplit::new(&cm).unwrap(),
+            PairHashSplit::new(&cs).unwrap(),
+        );
+        assert_eq!((cm.bits_per_row(), cs.bits_per_row()), (30, 33));
+        assert!(cm.fits_one_word(4) && !cs.fits_one_word(4) && cs.fits_one_word(3));
+        let word = hash128_seeded(0, &DataInput::Bytes(b"pair"));
+        for row in 0..4 {
+            let MatrixHash::Packed64(packed) = cm.row_hash(word, row) else {
+                panic!("3 x 1024 cells pack into 64 bits");
+            };
+            assert_eq!(
+                u128::from(packed),
+                (word >> (30 * row)) & ((1 << 30) - 1),
+                "row {row}"
+            );
+        }
+        assert!(PairHashSplit::new(&HydraCounter::UnivMon(UnivMon::new(4, 1, 16, 2))).is_none());
+    }
+
     /// Grids whose rows need more than the one 128-bit hash (6 rows of
     /// 3 × 1024 cells: 198 bits) or whose cells read one hash per row
     /// (12 × 1024 cells) take the general substring path, and still count
