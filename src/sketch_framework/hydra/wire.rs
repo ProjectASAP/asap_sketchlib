@@ -1247,7 +1247,9 @@ mod tests {
     /// key type of grids written before cells counted `(Q, m)` pairs. Every
     /// third cell stays empty.
     fn string_keyed_univmon_grid() -> Hydra {
-        let mut hydra = grid(HydraCounter::UnivMon(UnivMon::new(4, 2, 16, 3)));
+        let mut hydra = grid(HydraCounter::UnivMon(UnivMon::new(4, 2, 16, 3)))
+            .with_standard_update()
+            .expect("UnivMon cells");
         let keys = ["alpha", "beta", "gamma", "delta"];
         for (i, cell) in hydra.cells.as_mut_slice().iter_mut().enumerate() {
             let HydraCounter::UnivMon(cell) = cell else {
@@ -1258,6 +1260,51 @@ mod tests {
             }
         }
         hydra
+    }
+
+    /// A grid whose layout disagrees with its cells (one-layer, standard
+    /// cells) has no encoding, and a payload that says one-layer over
+    /// standard cells is rejected.
+    #[test]
+    fn hydra_univmon_layout_must_match_the_cells() {
+        let mut standard = string_keyed_univmon_grid();
+        let bytes = standard.to_asapv1().expect("serialize");
+        standard.one_layer_update = true;
+        assert!(
+            standard.to_asapv1().is_err(),
+            "one-layer grid over standard cells"
+        );
+
+        let (kind, metadata, payload) = envelope::split(&bytes).expect("split");
+        let mut meta: HydraUnivMonMetadata = from_slice(metadata).expect("metadata");
+        assert!(
+            !meta.cell_one_layer_update,
+            "a standard grid carries no flag"
+        );
+        meta.cell_one_layer_update = true;
+        let relabelled = envelope::encode(kind, &rmp_serde::to_vec_named(&meta).unwrap(), payload);
+        assert!(Hydra::from_asapv1(&relabelled).is_err());
+    }
+
+    /// A grid written before cells counted `(Q, m)` pairs, here string keys
+    /// under the standard update, still decodes and answers its G-sums, but
+    /// once a new update adds `bytes` keys to its heaps it can no longer be
+    /// encoded: its cells mix key variants.
+    #[test]
+    fn an_old_bare_key_grid_reads_but_does_not_reencode_after_an_update() {
+        let old = Hydra::from_asapv1(&string_keyed_univmon_grid().to_asapv1().unwrap())
+            .expect("old payloads decode");
+        let probe = [Some("x"), None];
+        assert!(old.query_key(&probe, &HydraQuery::L1Norm).is_ok());
+        let mut updated = old.clone();
+        updated
+            .update(&["x", "y"], &DataInput::Str("alpha"), None)
+            .unwrap();
+        let problem = updated
+            .to_asapv1()
+            .expect_err("mixed key variants")
+            .to_string();
+        assert!(problem.contains("mix"), "{problem}");
     }
 
     fn cm_counter() -> HydraCounter {

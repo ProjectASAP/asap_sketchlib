@@ -2279,16 +2279,31 @@ mod univmon_cell_tests {
         let records = stream();
         for one_layer in [true, false] {
             let mut hydra = univmon_hydra(16, one_layer);
+            // An empty grid keeps its layout across the wire: it merges
+            // with a grid of its own layout and refuses the other.
             let empty = Hydra::from_asapv1(&hydra.to_asapv1().unwrap()).unwrap();
+            assert!(
+                empty.clone().merge(&univmon_hydra(16, one_layer)).is_ok(),
+                "one_layer={one_layer}"
+            );
+            assert!(
+                empty.clone().merge(&univmon_hydra(16, !one_layer)).is_err(),
+                "one_layer={one_layer}"
+            );
             feed(&mut hydra, &records[..500]);
             let mut decoded = Hydra::from_asapv1(&hydra.to_asapv1().unwrap()).unwrap();
             feed(&mut decoded, &records[500..1000]);
             decoded.merge(&hydra).expect("same layout");
-            assert!(
-                empty.clone().merge(&univmon_hydra(16, true)).is_ok(),
-                "an empty grid decodes one-layer"
-            );
         }
+    }
+
+    /// The layout is chosen on an empty grid: once a cell holds data, the
+    /// cells' layout is fixed, and switching would panic on the next update.
+    #[test]
+    fn standard_update_refuses_a_grid_holding_data() {
+        let mut hydra = univmon_hydra(8, true);
+        hydra.update(&["0", "1"], &DataInput::U64(1), None).unwrap();
+        assert!(hydra.with_standard_update().is_err());
     }
 
     /// The heap G-sums (`query_key_from_heaps`) read only the subpopulation's
