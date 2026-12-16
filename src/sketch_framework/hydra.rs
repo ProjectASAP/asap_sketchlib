@@ -2772,6 +2772,60 @@ mod pair_key_tests {
         }
     }
 
+    /// Cells read through 128 bits (8 × 1024: 80 column bits, and 8 sign
+    /// bits for a Count Sketch) take the fast path too, packed in the
+    /// 128-bit layout, and it matches the general bit stream.
+    #[test]
+    fn pair_hash_split_fast_path_matches_the_bit_stream_in_128_bits() {
+        for cell in [
+            HydraCounter::CountMinSketch(
+                CountMinSketch::<Vector2D<i32>, FastPath>::with_dimensions(8, 1024),
+            ),
+            HydraCounter::CountSketch(CountSketch::<Vector2D<i32>, FastPath>::with_dimensions(
+                8, 1024,
+            )),
+        ] {
+            let split = PairHashSplit::new(&cell).expect("matrix cell");
+            assert!(split.fits_one_word(1), "{cell}: one row of 80 or 88 bits");
+            for m in 0..50u64 {
+                let mut pair = PairKey::new();
+                cell_key_into("g:x", &DataInput::U64(m), &mut pair);
+                let mut general = Vec::new();
+                split.row_hashes(&pair, 1, &mut general);
+                let fast = split.row_hash(
+                    hash128_seeded(PAIR_HASH_SEED_INDEX, &DataInput::Bytes(&pair)),
+                    0,
+                );
+                assert!(matches!(fast, MatrixHash::Packed128(_)), "{cell}");
+                assert_eq!(
+                    format!("{fast:?}"),
+                    format!("{:?}", general[0]),
+                    "{cell}, item {m}"
+                );
+            }
+        }
+    }
+
+    /// The split is worked out once, when the grid is built or decoded,
+    /// not on every update.
+    #[test]
+    fn pair_hash_split_is_cached_on_the_grid() {
+        for cell in count_matrix_cells().map(|(_, cell)| cell) {
+            let hydra = Hydra::with_schema(3, 8, ["g"], cell.clone()).unwrap();
+            assert_eq!(hydra.pair_split, PairHashSplit::new(&cell));
+            let decoded = Hydra::from_asapv1(&hydra.to_asapv1().unwrap()).unwrap();
+            assert_eq!(decoded.pair_split, PairHashSplit::new(&cell));
+        }
+        let univmon = Hydra::with_schema(
+            3,
+            8,
+            ["g"],
+            HydraCounter::UnivMon(UnivMon::new(4, 1, 16, 2)),
+        )
+        .unwrap();
+        assert_eq!(univmon.pair_split, None);
+    }
+
     /// Count-Min cells never read a sign bit, so their rows take only column
     /// bits: 30 per row for 3 × 1024 cells, so 4 rows fit one 128-bit hash,
     /// where Count Sketch rows take 33 bits and only 3 fit.
