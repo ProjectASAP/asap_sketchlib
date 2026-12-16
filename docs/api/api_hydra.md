@@ -42,17 +42,41 @@ one included, keeps it.
 fn update(&mut self, key: &[&str], value: &DataInput, count: Option<i32>) -> Result<(), String>
 ```
 
-UnivMon cells count the pair `(Q, m)` of the subpopulation and the value, the
-paper's accuracy-improving heuristic (§5); other counters count `m`. The pair
+UnivMon, Count-Min and Count Sketch cells count the pair `(Q, m)` of the
+subpopulation and the value, the paper's accuracy-improving heuristic (§5), so
+a subpopulation's item frequency reads only its own counts of `m`: colliding
+subpopulations add counter noise, never their counts of `m`. KLL and
+HyperLogLog cells count `m`, since they rank or count the values themselves.
+The pair
 is one `bytes` key: the subkey's length (`u32`, little-endian), the subkey, a
 tag naming the value's `DataInput` variant and its little-endian bytes. The
 value's type is part of the key (`I64(5)` and `U64(5)` are different values);
-`Str` and `String` share a tag. Row `i`'s cell counts the pair followed by `i`
-(`u32`, little-endian), so the `r` rows hash a pair independently: two pairs
-of one subpopulation that share a counter in one row's cell share one in
-another row only by chance, and the median over rows removes such a
-collision. Each heap key is therefore the pair plus 4 bytes; `query_top_k`
-strips the suffix.
+`Str` and `String` share a tag.
+
+Every Hydra row hashes a pair independently, so two pairs of one
+subpopulation that share a counter in one row's cell share one in another row
+only by chance, and the median over rows removes such a collision as it
+removes a colliding subpopulation:
+
+- Count-Min and Count Sketch cells store no keys. Following the paper's §5
+  ("One Large Hash per (Q_i, m_j) Pair"), the pair is hashed once, with the
+  128-bit hash at seed index 0, and the hash is cut into one substring per
+  Hydra row, from the low bits up. Each substring is the cell's column bits
+  (`⌈log2 cols⌉` per cell row) followed, for a Count Sketch, by its sign bits
+  (one per cell row); a Count-Min reads no sign, so it takes none. The bits
+  are packed in the layout the cell reads (`hash_layout_for_matrix`). The
+  paper relies on prior analyses showing that different substrings of one long
+  hash are independent enough. A grid needing more than 128 bits hashes the
+  pair again with the word index (`u32`, little-endian, from 1) appended for
+  each further 128 bits; a cell row's column bits never straddle two words.
+  The cut is worked out once per grid, when it is built or decoded.
+  `cargo run --release --example hydra_update_cost` measures the update cost
+  per cell update (best of 5 runs) for Count-Min, Count Sketch and UnivMon
+  cells on a fixed workload, on any version of the crate.
+- UnivMon cells keep their keys in heaps and re-hash them at query time, so
+  row `i`'s cell counts the pair followed by `i` (`u32`, little-endian). Each
+  heap key is therefore the pair plus 4 bytes; `query_top_k` strips the
+  suffix.
 
 ## Query
 
@@ -124,20 +148,25 @@ only if every row does:
 Negative counts void the bound.
 
 Grids written before cells counted `(Q, m)` pairs carry bare-value keys
-(`cell_key_type` `"u64"`, `"string"`, …) and no layout field, so they decode
-with the standard update. What still works on such a grid:
+(UnivMon `cell_key_type` `"u64"`, `"string"`, …; Count-Min and Count Sketch
+counters carry no keys, so nothing on the wire tells them apart) and no layout
+field, so UnivMon grids decode with the standard update. What still works on
+such a grid:
 
 - it can be read: `query_key`'s whole-cell G-sums (L1, L2, distinct count)
-  are correct;
-- `query_top_k` returns nothing and `query_frequency` reads about 0, since
-  no cell holds the `(Q, m)` keys they look up;
-- it cannot be updated and re-encoded: a new update adds `bytes` keys to
-  heaps that hold the old variant, and `to_asapv1` then fails ("cells mix
-  key variants");
-- merging it with a newer grid built with `with_standard_update()` is
-  allowed and mixes the two key schemes; merging it with a grid of the
-  default one-layer layout returns the layout-mismatch `Err` ("Hydra
-  one-layer and standard UnivMon cells cannot merge").
+  and `query_group_total` are correct;
+- `query_top_k` and `query_key_from_heaps` find nothing, and
+  `query_frequency` reads about 0 on all three counters, since no cell holds
+  the `(Q, m)` keys they look up;
+- a UnivMon grid cannot be updated and re-encoded: a new update adds `bytes`
+  keys to heaps that hold the old variant, and `to_asapv1` then fails ("cells
+  mix key variants"); Count-Min and Count Sketch grids take new updates, but
+  their old counts stay unreachable by `query_frequency`;
+- merging one with a newer grid is allowed and mixes the two key schemes,
+  except that an old UnivMon grid merges only with a grid built with
+  `with_standard_update()`: against the default one-layer layout it returns
+  the layout-mismatch `Err` ("Hydra one-layer and standard UnivMon cells
+  cannot merge").
 
 ## Merge
 

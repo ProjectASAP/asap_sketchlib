@@ -877,16 +877,14 @@ impl Hydra {
                 |i, j| counts[base + i * cell_cols + j],
             )))
         });
-        Ok(Hydra {
+        Ok(Hydra::from_parts(
             rows,
             cols,
-            cells: sketches,
-            prototype: HydraCounter::CountMinSketch(CountMinSketch::with_dimensions(
-                cell_rows, cell_cols,
-            )),
-            schema: schema_of(&meta.schema)?,
-            one_layer_update: false,
-        })
+            sketches,
+            HydraCounter::CountMinSketch(CountMinSketch::with_dimensions(cell_rows, cell_cols)),
+            schema_of(&meta.schema)?,
+            false,
+        ))
     }
 
     fn decode_cs(bytes: &[u8]) -> Result<Self, RmpDecodeError> {
@@ -901,16 +899,14 @@ impl Hydra {
                 |i, j| counts[base + i * cell_cols + j],
             )))
         });
-        Ok(Hydra {
+        Ok(Hydra::from_parts(
             rows,
             cols,
-            cells: sketches,
-            prototype: HydraCounter::CountSketch(CountSketch::with_dimensions(
-                cell_rows, cell_cols,
-            )),
-            schema: schema_of(&meta.schema)?,
-            one_layer_update: false,
-        })
+            sketches,
+            HydraCounter::CountSketch(CountSketch::with_dimensions(cell_rows, cell_cols)),
+            schema_of(&meta.schema)?,
+            false,
+        ))
     }
 
     /// The shared body of the two matrix variants' decoders: validate the
@@ -991,14 +987,14 @@ impl Hydra {
         let sketches = Vector2D::from_fn(rows, cols, |_, _| {
             counters.next().expect("one counter per grid cell")
         });
-        Ok(Hydra {
+        Ok(Hydra::from_parts(
             rows,
             cols,
-            cells: sketches,
-            prototype: HydraCounter::Hll(HyperLogLog::<Ertl>::default()),
-            schema: schema_of(&meta.schema)?,
-            one_layer_update: false,
-        })
+            sketches,
+            HydraCounter::Hll(HyperLogLog::<Ertl>::default()),
+            schema_of(&meta.schema)?,
+            false,
+        ))
     }
 
     fn decode_kll(bytes: &[u8]) -> Result<Self, RmpDecodeError> {
@@ -1038,14 +1034,14 @@ impl Hydra {
         let sketches = Vector2D::from_fn(rows, cols, |_, _| {
             counters.next().expect("one counter per grid cell")
         });
-        Ok(Hydra {
+        Ok(Hydra::from_parts(
             rows,
             cols,
-            cells: sketches,
-            prototype: HydraCounter::Kll(Kll::new(meta.cell_k as usize, meta.cell_m as usize)),
-            schema: schema_of(&meta.schema)?,
-            one_layer_update: false,
-        })
+            sketches,
+            HydraCounter::Kll(Kll::new(meta.cell_k as usize, meta.cell_m as usize)),
+            schema_of(&meta.schema)?,
+            false,
+        ))
     }
 
     fn decode_univmon(bytes: &[u8]) -> Result<Self, RmpDecodeError> {
@@ -1135,19 +1131,19 @@ impl Hydra {
         let sketches = Vector2D::from_fn(rows, cols, |_, _| {
             counters.next().expect("one counter per grid cell")
         });
-        Ok(Hydra {
+        Ok(Hydra::from_parts(
             rows,
             cols,
-            cells: sketches,
-            prototype: HydraCounter::UnivMon(UnivMon::new(
+            sketches,
+            HydraCounter::UnivMon(UnivMon::new(
                 shape.heap_size as usize,
                 shape.rows as usize,
                 shape.cols as usize,
                 shape.layers as usize,
             )),
-            schema: schema_of(&meta.schema)?,
+            schema_of(&meta.schema)?,
             one_layer_update,
-        })
+        ))
     }
 }
 

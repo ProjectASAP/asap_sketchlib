@@ -11,9 +11,12 @@
 //! escaped) and the public matrix hash at `HYDRA_SEED_INDEX`. The counts it predicts
 //! are a grouping of the generated stream, not a reading of the grid.
 //!
-//! Every record carries the same payload value, so each cell's Count-Min holds
-//! a single key and its estimate is the exact mass the cell received. That
-//! turns the grid laws into equalities instead of bounds.
+//! Every record carries the same payload value. A cell counts one
+//! `(subpopulation, payload)` pair per subpopulation it holds, hashed for its
+//! row as `docs/api/api_hydra.md` documents, so the cell's total (its Count-Min row
+//! sum) is the exact mass it received, and its estimate of one pair is at
+//! least that pair's mass and at most the total. That turns the write laws
+//! into equalities.
 //!
 //! Two laws pin the algorithm between them: the grid holds exactly the writes
 //! the encoding places, and a query answers a median of the cells its own
@@ -21,10 +24,10 @@
 //! falls below the records it counts, that a generalization never reads below
 //! its specialization — follows from those two.
 
-use asap_sketchlib::common::input::{HydraCounter, HydraQuery};
+use asap_sketchlib::common::input::HydraCounter;
 use asap_sketchlib::{
-    CountMinSketch, DataInput, FastPath, HYDRA_SEED_INDEX, Hydra, MatrixFastHash, Vector2D,
-    hash_for_matrix_seeded,
+    CountMinSketch, DataInput, FastPath, HYDRA_SEED_INDEX, Hydra, MatrixFastHash, MatrixHash,
+    MatrixHashLayout, Vector2D, hash_for_matrix_seeded, hash_layout_for_matrix, hash128_seeded,
 };
 use proptest::prelude::*;
 
@@ -127,8 +130,48 @@ fn cell(hydra: &Hydra, row: usize, col: usize) -> i64 {
         .cells
         .get(row, col)
         .expect("a cell inside the declared grid")
-        .query(&HydraQuery::Frequency(payload()))
-        .expect("Count-Min answers a frequency query") as i64
+        .total_mass()
+        .expect("Count-Min has a total") as i64
+}
+
+/// The `(Q, m)` key cells count for the payload of the subpopulation
+/// `subkey`: the subkey's length as a little-endian `u32`, the subkey, the
+/// `Str` tag `14` and the payload's bytes.
+fn pair_key(subkey: &str) -> Vec<u8> {
+    let mut key = (subkey.len() as u32).to_le_bytes().to_vec();
+    key.extend_from_slice(subkey.as_bytes());
+    key.push(14);
+    key.extend_from_slice(PAYLOAD.as_bytes());
+    key
+}
+
+/// Hydra row `row`'s hash of the payload pair of `subkey`, as
+/// `docs/api/api_hydra.md` documents: one 128-bit hash of the pair cut into
+/// one substring per Hydra row from the low bits up, each the cell's column
+/// bits (`⌈log2 cols⌉` per cell row); a Count-Min takes no sign bits. The
+/// oracle's Count-Min (2 × 64) packs into 64 bits, columns from the low end.
+fn row_hash(subkey: &str, row: usize) -> MatrixHash {
+    let (cell_rows, col_bits) = (2usize, 6usize);
+    assert_eq!(
+        hash_layout_for_matrix(cell_rows, 64),
+        MatrixHashLayout::Packed64
+    );
+    let per_row = cell_rows * col_bits;
+    assert!((row + 1) * per_row <= 128);
+    let substring = hash128_seeded(0, &DataInput::Bytes(&pair_key(subkey))) >> (row * per_row);
+    MatrixHash::Packed64((substring & ((1 << per_row) - 1)) as u64)
+}
+
+/// One cell's estimate of the payload pair of the subpopulation `subkey`.
+fn cell_pair(hydra: &Hydra, row: usize, col: usize, subkey: &str) -> i64 {
+    let HydraCounter::CountMinSketch(cell) = hydra
+        .cells
+        .get(row, col)
+        .expect("a cell inside the declared grid")
+    else {
+        panic!("Count-Min cells");
+    };
+    i64::from(cell.estimate_with_hash(&row_hash(subkey, row)))
 }
 
 /// Asks for `{ labels[i] = values[i] : bit i of mask is set }`.
@@ -333,11 +376,12 @@ proptest! {
 
         for (values, mask) in probes(&records, labels.len()) {
             let values = borrow(&values);
-            let cols_of = columns(rows, cols, &subkey(&labels, &values, mask));
+            let subkey = subkey(&labels, &values, mask);
+            let cols_of = columns(rows, cols, &subkey);
             let row_estimates: Vec<i64> = cols_of
                 .iter()
                 .enumerate()
-                .map(|(r, c)| cell(&hydra, r, *c))
+                .map(|(r, c)| cell_pair(&hydra, r, *c, &subkey))
                 .collect();
 
             let seen = ask(&hydra, &values, mask);
