@@ -173,6 +173,41 @@ fn hydra_sizing_meets_the_target() {
     }
 }
 
+/// FrequencyL2 sized at (ε 0.2, δ 0.05): split over the one-layer update's
+/// 8 strata, the cells' δ needs more L2 rows than a 128-bit hash holds, so
+/// `params_for` sizes for the standard update and says so, and the bound at
+/// those parameters meets the target.
+#[test]
+fn hydra_l2_sizing_falls_back_to_the_standard_update() {
+    let data = HydraData {
+        arity: Some(3),
+        n: Some(100_000),
+        total_weight: Some(100_000),
+        group_l2: Some(8_000.0),
+        ..HydraData::default()
+    };
+    let (epsilon, delta) = (0.2, 0.05);
+    let p = Hydra::params_for(StatisticKind::FrequencyL2, epsilon, delta, &data).unwrap();
+    assert!(p.standard_update, "{p:?}");
+    let bound =
+        Hydra::theoretical_error(StatisticKind::FrequencyL2, &p, &data, Some(delta)).unwrap();
+    assert!(
+        bound.epsilon <= epsilon && bound.delta.is_some_and(|d| d <= delta),
+        "{bound:?}"
+    );
+    // The same parameters under the default one-layer update miss the target.
+    let one_layer = HydraParams {
+        standard_update: false,
+        ..p
+    };
+    let missed =
+        Hydra::theoretical_error(StatisticKind::FrequencyL2, &one_layer, &data, Some(delta));
+    assert!(
+        missed.is_none_or(|bound| bound.epsilon > epsilon || bound.delta.is_none_or(|d| d > delta)),
+        "{missed:?}"
+    );
+}
+
 #[test]
 fn hydra_sizing_meets_the_target_for_every_cell_kind() {
     let data = HydraData {

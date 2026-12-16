@@ -46,7 +46,9 @@ pub struct HydraParams {
     pub cell: HydraCell,
     /// Whether UnivMon cells take the standard update
     /// ([`Hydra::with_standard_update`]); false, the default, prices the
-    /// one-layer update. Other cells have one layout.
+    /// one-layer update. Other cells have one layout. `params_for` may
+    /// return it `true` (FrequencyL2 it cannot size one-layer), and the grid
+    /// built from those parameters must then call `with_standard_update()`.
     pub standard_update: bool,
 }
 
