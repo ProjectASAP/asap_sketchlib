@@ -2,8 +2,8 @@
 
 One `proptest` law per line. Each compares the sketch against an answer
 computed without it; what that answer is comes first in every section. One
-file per sketch under `tests/pbt/`. `cargo test --test pbt` runs 357 laws;
-with `--all-features`, 408, adding the three **experimental** modules. Every
+file per sketch under `tests/pbt/`. `cargo test --test pbt` runs 360 laws;
+with `--all-features`, 411, adding the three **experimental** modules. Every
 law was mutation-checked: break the implementation, the law goes red. Shared
 generators, `grid` and `round_trip!` live in `support.rs`.
 
@@ -259,7 +259,7 @@ Compaction is randomized, so no law names retained items. Compared against: the 
 
 - count
   - `count() == n` below compaction
-  - merged `count()` within `max(0.1 n, 4)` of `|xs| + |ys|`
+  - merged `count() == |xs| + |ys|`
 - quantiles
   - `quantile(q)` non-decreasing in `q`
   - `quantile(0.0)`, `quantile(1.0)` inside `[min, max]` of the stream
@@ -276,6 +276,15 @@ Compaction is randomized, so no law names retained items. Compared against: the 
   - `clear` re-seeds from the stored seed: replay == fresh, items and levels
 - wire
   - ASAPv1 keeps count and quantiles under NaN, ±inf, ±0, f64 extremes
+
+## kll_compaction.rs — 4
+
+Compaction lemmas, checked on every update and every merge through `level_bounds_top_down` / `items_top_down`. Compared against: the levels before the step plus the new items. No law names a coin outcome. `k` 8-48, streams up to 1500, distinct or narrow-domain.
+
+- every update is a cascade of halvings: a compaction of level `h` takes a sub-multiset of its sorted input and promotes every other item, starting at item 0 or 1; every level then within `max(m, ceil(k * (2/3)^height))`
+- every merge is a cascade of halvings of the combined levels; retained items within the summed capacities
+- rank error of every stream value, and `|count() - n|`, within the sum of `2^h` over the compactions so far
+- every compaction moves an even number of items; `count() == n`
 
 ## kll_dynamic.rs — 14
 

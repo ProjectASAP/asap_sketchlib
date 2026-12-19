@@ -190,6 +190,13 @@ signals a backwards-compatible change.
 
 ### Fixed
 
+- **KLL and KllDynamic compaction conserves weight**: compacting an
+  odd-sized level keeps its smallest item at that level and halves the rest,
+  so `count()` equals the number of inserts, before and after `merge`. An
+  odd-sized level was halved whole, so the count drifted (RMS about 0.5% of
+  `n` at `k = 200`). At `k = 200`, `n = 30000`, the
+  fraction of sketches whose largest rank error over 99 quantiles exceeds
+  `2.296 / k^0.9723` drops from 19.6% to 3.8%.
 - **Breaking: `CountMinSketchFold::new` and `CountSketchFold::new` panic
   for `full_cols` above 65536** (`MAX_FULL_COLS`). A full column is stored as
   `u16`, and a wider sketch folded distinct columns together.

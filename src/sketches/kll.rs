@@ -204,6 +204,18 @@ pub(crate) fn randomly_halve_up<T: Copy>(
     num_survivors
 }
 
+/// Compacts a sorted level of a merge: an odd item out (the smallest) stays,
+/// and every other item of the rest is returned for promotion, so the
+/// level's weight moves up whole.
+pub(crate) fn halve_sorted_level<T: Copy>(level: &mut Vec<T>, offset: usize) -> Vec<T> {
+    let pop = level.len();
+    let keep = pop % 2;
+    let num_survivors = randomly_halve_up(level.as_mut_slice(), keep, pop - keep, offset);
+    let promoted = level.split_off(pop - num_survivors);
+    level.truncate(keep);
+    promoted
+}
+
 /// Merges two contiguous sorted runs in `slice` using `NumericalValue::total_cmp`.
 /// `slice[..left_len]` is the first sorted run, `slice[left_len..]` is the
 /// second.  `buf` is a reusable scratch buffer.
@@ -591,7 +603,10 @@ impl<T: NumericalValue> Kll<T> {
         }
 
         let offset = usize::from(self.coin.toss());
-        let num_survivors = randomly_halve_up(&mut self.items, beg, pop, offset);
+        // An odd item out, the smallest, stays at this level.
+        let keep = pop % 2;
+        let kept = self.items[beg];
+        let num_survivors = randomly_halve_up(&mut self.items, beg + keep, pop - keep, offset);
         let surv_start = beg + pop - num_survivors;
 
         let pop_above = self.levels[h + 2] - end;
@@ -603,7 +618,11 @@ impl<T: NumericalValue> Kll<T> {
             );
         }
 
-        let delta = surv_start - beg;
+        let new_start = surv_start - keep;
+        if keep == 1 {
+            self.items[new_start] = kept;
+        }
+        let delta = new_start - beg;
         if delta > 0 && h > 0 {
             let lo = self.levels[0];
             let hi = beg;
@@ -616,7 +635,7 @@ impl<T: NumericalValue> Kll<T> {
             }
         }
 
-        self.levels[h] = surv_start;
+        self.levels[h] = new_start;
         self.levels[h + 1] = surv_start;
         crate::analytics::ops::add(2);
     }
@@ -777,17 +796,12 @@ impl<T: NumericalValue> Kll<T> {
                     self.rebuild_capacity_cache();
                     work.resize(self.num_levels + 1, Vec::new());
                 }
-                let pop = work[h].len();
                 let offset = usize::from(self.coin.toss());
-                let num_survivors = randomly_halve_up(work[h].as_mut_slice(), 0, pop, offset);
-                let discard = pop - num_survivors;
-                // The survivors move to the front, and level h+1 is appended.
-                crate::analytics::ops::add(2 * num_survivors + 2 * work[h + 1].len());
-                work[h].drain(0..discard);
+                let mut promoted = halve_sorted_level(&mut work[h], offset);
+                crate::analytics::ops::add(2 * promoted.len() + 2 * work[h + 1].len());
 
                 // Promote the (sorted) survivors into level h+1, merging
                 // with its existing (already-sorted) content.
-                let mut promoted = std::mem::take(&mut work[h]);
                 let left_len = promoted.len();
                 promoted.append(&mut work[h + 1]);
                 merge_sorted_runs(promoted.as_mut_slice(), left_len, &mut merge_buf);
@@ -2023,17 +2037,8 @@ mod tests {
         );
     }
 
-    // Note on the count assertion: `count()` is only *approximately* N even
-    // for a sketch built by plain `update()` calls with no merge involved —
-    // odd-sized levels can resolve to `2*ceil(pop/2)` or `2*floor(pop/2)`
-    // depending on the compaction coin, off by +/-1 per affected level (see
-    // `generic_kll_i64_sanity` above, which already documents this and
-    // budgets a 5% tolerance). That's an inherent property of
-    // randomized-halving KLL. Merging into an *empty* target, though, is a
-    // pure structural no-op — `other`'s levels already each satisfy their
-    // own capacity, so folding them into an empty self triggers no further
-    // compaction at all — so `dst.count()` must come out **exactly equal**
-    // to `src.count()`, whatever that value is.
+    // Merging into an empty target compacts nothing, so the merged count
+    // equals the source's.
     #[test]
     fn merge_into_empty_target_preserves_weight_issue_68_repro() {
         let mut src = Kll::<f64>::with_k(SKETCH_K);
@@ -2041,13 +2046,8 @@ mod tests {
             src.update(&(i as f64));
         }
 
-        // Sanity: plain inserts (no merge) track N closely; confirms the
-        // source sketch itself is healthy before we exercise merge.
         let src_count = src.count();
-        assert!(
-            (980..=1020).contains(&src_count),
-            "source sketch count before merge should track N=1000 closely, got {src_count}"
-        );
+        assert_eq!(src_count, 1000, "compaction conserves weight");
 
         let mut dst = Kll::<f64>::with_k(SKETCH_K);
         assert_eq!(dst.count(), 0, "target must start empty for this repro");
@@ -2111,28 +2111,12 @@ mod tests {
 
         let count_a = a.count();
         let count_b = b.count();
-        // Sanity: plain-insert counts track N closely (see note above).
-        assert!(
-            (count_a as f64 - values_a.len() as f64).abs() / (values_a.len() as f64) < 0.03,
-            "sketch a count before merge diverged from N: count={count_a}, n={}",
-            values_a.len()
-        );
-        assert!(
-            (count_b as f64 - values_b.len() as f64).abs() / (values_b.len() as f64) < 0.03,
-            "sketch b count before merge diverged from N: count={count_b}, n={}",
-            values_b.len()
-        );
+        assert_eq!(count_a, values_a.len(), "compaction conserves weight");
+        assert_eq!(count_b, values_b.len(), "compaction conserves weight");
 
         a.merge(&b);
 
-        let merged_count = a.count() as f64;
-        let expected_count = (count_a + count_b) as f64;
-        assert!(
-            (merged_count - expected_count).abs() / expected_count < 0.03,
-            "merging two non-empty sketches must preserve total weight (within the \
-             same rounding budget as ordinary inserts): merged={merged_count}, \
-             expected~={expected_count} (count_a={count_a}, count_b={count_b})"
-        );
+        assert_eq!(a.count(), count_a + count_b, "merge conserves weight");
 
         let mut union: Vec<f64> = values_a.iter().chain(values_b.iter()).copied().collect();
         union.sort_by(|x, y| x.partial_cmp(y).unwrap());
@@ -2220,12 +2204,7 @@ mod tests {
             sketch.update(&v);
         }
 
-        // Weighted count after random compactions is approximately n but not exact.
-        let count = sketch.count() as f64;
-        assert!(
-            (count - n as f64).abs() / (n as f64) < 0.05,
-            "count={count} diverged from n={n}"
-        );
+        assert_eq!(sketch.count(), n as usize, "compaction conserves weight");
 
         let cdf = sketch.cdf();
         let p50 = cdf.value_at(0.5);

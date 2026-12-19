@@ -191,6 +191,18 @@ impl KllShape {
     }
 }
 
+/// `3 + (r + 1)/r·(c + s·lg(c_b + 1))`: the append, then the compactions
+/// amortized over the `r` updates that refill the bottom level, `r = c_b`
+/// for known `n` and `m` for unknown `n`, when `c_b` is `k`.
+fn kll_update_ops(params: &KllParams, data: &StreamData, c: f64, s: f64) -> f64 {
+    let shape = KllShape::new(params, data.n());
+    let refill = match data.n() {
+        Some(_) => shape.bottom,
+        None => normalized_k_m(params.k, params.m).1,
+    } as f64;
+    3.0 + (refill + 1.0) / refill * (c + s * lg(shape.bottom as f64 + 1.0))
+}
+
 /// `L̂`, the most levels one KLL state holds after `n` updates.
 pub(crate) fn kll_levels(params: &KllParams, n: Option<u64>) -> usize {
     KllShape::new(params, n.map(|n| usize::try_from(n).unwrap_or(usize::MAX))).levels
@@ -232,7 +244,7 @@ impl<T: NumericalValue> SketchAnalytics for Kll<T> {
     }
 
     fn theoretical_update_ops(params: &KllParams, data: &StreamData) -> f64 {
-        15.0 + lg(KllShape::new(params, data.n()).bottom as f64 + 1.0)
+        kll_update_ops(params, data, 16.0, 1.0)
     }
 
     fn theoretical_query_ops(
@@ -285,7 +297,7 @@ impl<T: NumericalValue> SketchAnalytics for KllDynamic<T> {
     }
 
     fn theoretical_update_ops(params: &KllParams, data: &StreamData) -> f64 {
-        11.0 + 2.0 * lg(KllShape::new(params, data.n()).bottom as f64 + 1.0)
+        kll_update_ops(params, data, 10.0, 2.0)
     }
 
     fn theoretical_query_ops(
