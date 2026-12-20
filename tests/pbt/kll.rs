@@ -2,8 +2,8 @@
 //!
 //! Karnin, Lang, Liberty, FOCS '16. Compaction is randomized, so a law may
 //! not name the items it keeps. What survives: a quantile is monotone in q,
-//! it is one of the ingested values, the count and the quantile error stay
-//! inside the band the compaction schedule allows, `rank` and `cdf` agree
+//! it is one of the ingested values, the count is exact, the quantile error
+//! stays inside the band the compaction schedule allows, `rank` and `cdf` agree
 //! with each other, and a seeded sketch replays exactly.
 //!
 //! The sketch carries no separate min/max register, so the extremes are only
@@ -102,21 +102,14 @@ proptest! {
     }
 
     #[test]
-    fn kll_merged_count_stays_within_a_relative_band(
+    fn kll_merged_count_is_exact(
         k in 32u16..256,
         a in prop::collection::vec(-1e5f64..1e5, 0..400),
         b in prop::collection::vec(-1e5f64..1e5, 0..400),
     ) {
         let mut merged = kll_of(k, &a);
         merged.merge(&kll_of(k, &b));
-
-        let n = (a.len() + b.len()) as f64;
-        let got = merged.count() as f64;
-        let slack = (0.10 * n).max(4.0);
-        prop_assert!(
-            (got - n).abs() <= slack,
-            "k={} n={} count()={} outside +/-{}", k, n, got, slack
-        );
+        prop_assert_eq!(merged.count(), a.len() + b.len(), "k={}", k);
     }
 
     // ===== Quantiles =====

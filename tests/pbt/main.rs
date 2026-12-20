@@ -22,6 +22,7 @@ mod heaps;
 mod hll;
 mod hydra;
 mod kll;
+mod kll_compaction;
 mod kll_dynamic;
 mod kmv;
 mod nitro;

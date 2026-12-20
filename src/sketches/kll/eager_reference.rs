@@ -4,7 +4,7 @@
 
 use super::{
     CAPACITY_CACHE_LEN, CAPACITY_DECAY, Coin, MAX_K, MAX_LEVELS, compute_max_capacity,
-    merge_sorted_runs, randomly_halve_up,
+    halve_sorted_level, merge_sorted_runs, randomly_halve_up,
 };
 use crate::common::numerical::NumericalValue;
 
@@ -88,7 +88,9 @@ impl<T: NumericalValue> EagerKll<T> {
             self.items[beg..end].sort_unstable_by(T::total_cmp);
         }
         let offset = usize::from(self.coin.toss());
-        let num_survivors = randomly_halve_up(&mut self.items, beg, pop, offset);
+        let keep = pop % 2;
+        let kept = self.items[beg];
+        let num_survivors = randomly_halve_up(&mut self.items, beg + keep, pop - keep, offset);
         let surv_start = beg + pop - num_survivors;
         let pop_above = self.levels[h + 2] - end;
         if pop_above > 0 {
@@ -98,7 +100,11 @@ impl<T: NumericalValue> EagerKll<T> {
                 &mut self.merge_buf,
             );
         }
-        let delta = surv_start - beg;
+        let new_start = surv_start - keep;
+        if keep == 1 {
+            self.items[new_start] = kept;
+        }
+        let delta = new_start - beg;
         if delta > 0 && h > 0 {
             let lo = self.levels[0];
             let hi = beg;
@@ -109,7 +115,7 @@ impl<T: NumericalValue> EagerKll<T> {
                 *lvl += delta;
             }
         }
-        self.levels[h] = surv_start;
+        self.levels[h] = new_start;
         self.levels[h + 1] = surv_start;
     }
 
@@ -184,12 +190,8 @@ impl<T: NumericalValue> EagerKll<T> {
                     self.rebuild_capacity_cache();
                     work.resize(self.num_levels + 1, Vec::new());
                 }
-                let pop = work[h].len();
                 let offset = usize::from(self.coin.toss());
-                let num_survivors = randomly_halve_up(work[h].as_mut_slice(), 0, pop, offset);
-                let discard = pop - num_survivors;
-                work[h].drain(0..discard);
-                let mut promoted = std::mem::take(&mut work[h]);
+                let mut promoted = halve_sorted_level(&mut work[h], offset);
                 let left_len = promoted.len();
                 promoted.append(&mut work[h + 1]);
                 merge_sorted_runs(promoted.as_mut_slice(), left_len, &mut merge_buf);

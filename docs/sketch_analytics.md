@@ -536,7 +536,7 @@ In the formulas, `R` and `L` are a state's items and levels, and the trait puts 
 | Rank error | | `Absolute(L1)`, `ε = 2.07·s(δ)/k^0.9646`, `δ` chosen, none for `k < 32`; contract `kll_rank_measured_99_v1`, or `kll_rank_measured_99_delta_scaled_v1` for `δ < 0.01` |
 | Rank sizing | | `k = max(32, ⌈(2.07·s(δ)/ε)^(1/0.9646)⌉)`, `m = 8`, `None` when `k > 26602` |
 | Memory | `O(k + m·log(n/k))` | `theoretical_memory_bytes(k, m, n)` |
-| Update | `O(log k)` average | `15 + lg(c_b + 1)` |
+| Update | `O(log k)` average | `3 + (c_b + 1)/c_b·(16 + lg(c_b + 1))` |
 | Query Quantile | `O(R log R)` | `3R + R·lg R + 2L + lg R + 2` |
 | Query Rank | `O(R)` | `R + 2L` |
 | Merge | `O(R + B log B)` | `B·lg B + 16R + 8L + 40`, with `R = R_a + R_b`, `B` the two bottom levels' sizes summed and `L` the merged state's levels |
@@ -549,7 +549,9 @@ In the formulas, `R` and `L` are a state's items and levels, and the trait puts 
 - `s(δ)` is 1 for `δ ≥ 0.01`.
   Below that it is `z(1 − δ/2)/z(1 − 0.005)`, with `z` the standard normal quantile, which assumes the error is Gaussian and is not measured, and the `delta_scaled` contract names mark this.
 - An update appends to the bottom level at 3 ops, and when that level is full it sorts it, halves it into the level above, and repeats while levels overflow.
-  Averaged over the first `n` updates, the sort costs `lg(c_b + 1)` and the rest at most 15, and with `n` unknown `c_b` is `k`.
+  A compaction of an odd-sized level leaves its smallest item behind, so the bottom level compacts every `c_b` updates when `c_b` is even.
+  Averaged over the first `n` updates, the append costs 3 and the compactions at most `(c_b + 1)/c_b·(16 + lg(c_b + 1))`, the sort being the `lg` term.
+  With `n` unknown, `c_b` is `k` inside the `lg` and `m` in the ratio.
 - The worst single update compacts every level, at most `(c_b + 1)·lg(c_b + 1) + 12R − 4c_b + 15L + 18 + (L − 1)(L + 2)/2`.
 - A quantile query copies the `R` items, sorts them by value, accumulates their weights, and binary-searches, and `quantile_cached` reuses that until the next update at `lg R + 2` per query.
 - A rank query reads every item and each level's two bounds.
@@ -568,7 +570,7 @@ Parameters, data inputs, clamping and shapes as Kll.
 |---|---|---|
 | Quantile and Rank error and sizing | | as Kll |
 | Memory | `O(k + m·log(n/k))` | `size_of::<Self>() + size_of::<T>()·max(3k, 2(R̂(n) + 1)) + 16·(L̂(n) + 1)` |
-| Update | `O(log k)` average | `11 + 2·lg(c_b + 1)` |
+| Update | `O(log k)` average | `3 + (c_b + 1)/c_b·(10 + 2·lg(c_b + 1))` |
 | Query Quantile | `O(R log R)` | `3R + R·lg R + 2L + lg R + 2` |
 | Query Rank | `O(R)` | `R + 2L` |
 | Merge | `O(R log k)` | `S + 16R + 8L`, with `S` each level's size times its `lg`, summed over both states |
