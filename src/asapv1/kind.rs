@@ -8,6 +8,9 @@ pub(crate) const HLL_HIP: &[u8] = &[HLL_FAMILY, 0x04];
 /// Retired HLL HIP kind that also carried `kxq0` / `kxq1`: decoded, with
 /// those two recomputed from the registers, and never encoded.
 pub(crate) const HLL_HIP_WITH_KXQ: &[u8] = &[HLL_FAMILY, 0x03];
+/// HLL Classic while sparse: the exact set of distinct item hashes, up to
+/// `2^precision / 8` of them (spec §3.1). A dense one is `HLL_CLASSIC`.
+pub(crate) const HLL_CLASSIC_SPARSE: &[u8] = &[HLL_FAMILY, 0x05];
 pub(crate) const HLL_CLASSIC_DELTA: &[u8] = &[HLL_FAMILY, 0x81];
 pub(crate) const HLL_ERTL_DELTA: &[u8] = &[HLL_FAMILY, 0x82];
 pub(crate) const COUNT_MIN: &[u8] = &[0x02, 0x00];
