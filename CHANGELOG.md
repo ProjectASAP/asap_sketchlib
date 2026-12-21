@@ -205,6 +205,12 @@ signals a backwards-compatible change.
 - **Breaking: `CountMinSketchFold::new` and `CountSketchFold::new` panic
   for `full_cols` above 65536** (`MAX_FULL_COLS`). A full column is stored as
   `u16`, and a wider sketch folded distinct columns together.
+- **`CountMinHll::estimate` estimates from the register-wise minimum** of
+  the key's buckets, so a key alone in one bucket reads exactly its own
+  registers. It took the smallest per-bucket estimate, and the classic
+  estimator is not monotone in its registers: a bucket shared with a few more
+  values could read below the clean one (652.7 against 647.8 at `p = 8`).
+  New `Vector3D::fast_col` returns the column a hash selects in a row.
 - **`CountMinSketch` Total is `AsIfBuiltOverUnion` in the capability
   table**, not `Exact`: with Nitro sampling enabled it is an unbiased
   estimate.

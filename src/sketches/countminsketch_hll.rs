@@ -8,10 +8,10 @@
 //! across them, and no Count-Sketch sign anywhere — where **every
 //! `(row, col)` bucket is a small HyperLogLog**. Each insert routes `key` to one column per
 //! row and records `distinct_value` into that bucket's HLL registers.
-//! Querying a key reads the same buckets and returns the **minimum** HLL
-//! estimate across rows: a bucket accumulates the distinct values of every
-//! key that lands in it, so each row can only over-report, and the smallest
-//! row is the tightest bound.
+//! Querying a key reads the same buckets, takes the register-wise **minimum**
+//! across rows and estimates from it: a bucket accumulates the distinct values
+//! of every key that lands in it, so each of its registers is at least the
+//! key's own, and the register-wise minimum is the tightest such bound.
 //!
 //! Storage is a [`Vector3D<u8>`](crate::Vector3D) of shape
 //! `rows × cols × 2^precision`: the third dimension is the HLL register array
@@ -199,18 +199,25 @@ impl<H: SketchHasher> CountMinHll<H> {
         }
     }
 
-    /// Estimates the number of distinct values seen for `key`.
-    ///
-    /// Each of the `rows` buckets `key` maps to holds an HLL over the
-    /// `distinct_value`s of *every* key that hashes to that bucket, so a
-    /// bucket can only ever over-report this key's distinct count. The
-    /// error is therefore one-sided and the minimum across rows is the
-    /// tightest available estimate.
+    /// The classic HyperLogLog estimate of the register-wise minimum of `key`'s
+    /// buckets. The minimum is the key's own registers when one of its buckets
+    /// holds no other key.
     pub fn estimate(&self, key: &DataInput) -> f64 {
         let col_hash = H::hash128_seeded(0, key);
         crate::analytics::ops::add(self.buckets.rows() << self.precision);
-        self.buckets
-            .fast_query_min(&col_hash, |registers, _row| classic_estimate(registers))
+        let mut registers = self
+            .buckets
+            .bucket_slice(0, self.buckets.fast_col(&col_hash, 0))
+            .to_vec();
+        for row in 1..self.buckets.rows() {
+            let bucket = self
+                .buckets
+                .bucket_slice(row, self.buckets.fast_col(&col_hash, row));
+            for (register, &other) in registers.iter_mut().zip(bucket) {
+                *register = (*register).min(other);
+            }
+        }
+        classic_estimate(&registers)
     }
 
     /// Merges another sketch by taking the element-wise register maximum.
@@ -251,6 +258,73 @@ mod tests {
 
     fn key(s: &'static str) -> DataInput<'static> {
         DataInput::Str(s)
+    }
+
+    /// A key alone in one of its buckets reads exactly what a sketch fed only
+    /// that key reads, whatever its other buckets hold.
+    #[test]
+    fn a_key_alone_in_one_bucket_reads_its_own_registers() {
+        let (rows, cols, precision) = (3, 16, 4);
+        let keys: Vec<u64> = (0..24).collect();
+        let values = |k: u64| (0..5 + k % 9).map(move |j| k * 1_000 + j);
+        let mut sketch = CountMinHll::<DefaultXxHasher>::with_dimensions(rows, cols, precision);
+        for &k in &keys {
+            for v in values(k) {
+                sketch.update(&DataInput::U64(k), &DataInput::U64(v));
+            }
+        }
+        let col = |k: u64, row: usize| {
+            let hash = DefaultXxHasher::hash128_seeded(0, &DataInput::U64(k));
+            sketch.as_storage().fast_col(&hash, row)
+        };
+        let mut checked = 0;
+        for &a in &keys {
+            let alone = (0..rows).any(|r| keys.iter().all(|&b| b == a || col(b, r) != col(a, r)));
+            if !alone {
+                continue;
+            }
+            let mut own = CountMinHll::<DefaultXxHasher>::with_dimensions(1, 2, precision);
+            for v in values(a) {
+                own.update(&DataInput::U64(a), &DataInput::U64(v));
+            }
+            assert_eq!(
+                sketch.estimate(&DataInput::U64(a)),
+                own.estimate(&DataInput::U64(a)),
+                "key {a}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "some key sits alone in a bucket");
+    }
+
+    /// A key sharing one row's bucket with a few values of another reads its
+    /// clean row's registers, even where that shared bucket's classic estimate
+    /// falls below the clean one.
+    #[test]
+    fn a_shared_bucket_never_pulls_the_estimate_below_the_clean_row() {
+        let mut sketch = CountMinHll::<DefaultXxHasher>::with_dimensions(2, 16, 8);
+        let grid = sketch.as_storage().clone();
+        let col = |k: u64, row: usize| {
+            let hash = DefaultXxHasher::hash128_seeded(0, &DataInput::U64(k));
+            grid.fast_col(&hash, row)
+        };
+        let (a, b) = (0u64, 4u64);
+        assert!(col(a, 0) != col(b, 0) && col(a, 1) == col(b, 1));
+        let mut own = CountMinHll::<DefaultXxHasher>::with_dimensions(1, 2, 8);
+        for v in 0..660u64 {
+            sketch.update(&DataInput::U64(a), &DataInput::U64(v));
+            own.update(&DataInput::U64(a), &DataInput::U64(v));
+        }
+        for v in 0..64u64 {
+            sketch.update(&DataInput::U64(b), &DataInput::U64(1_000_000 + v));
+        }
+        let shared = classic_estimate(sketch.as_storage().bucket_slice(1, col(a, 1)));
+        let clean = own.estimate(&DataInput::U64(a));
+        assert!(
+            shared < clean,
+            "the shared bucket reads {shared} below {clean}"
+        );
+        assert_eq!(sketch.estimate(&DataInput::U64(a)), clean);
     }
 
     /// HyperLogLog's own relative-error band at this precision: `z` standard
