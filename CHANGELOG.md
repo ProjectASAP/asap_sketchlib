@@ -286,6 +286,14 @@ signals a backwards-compatible change.
   `NitroBatch::with_target_and_seed` and `Nitro::with_seed` start the cursor
   at a SplitMix64 mix of the seed rather than `seed % 65536`, under which
   seeds `s` and `s + 1` replayed one schedule shifted by a draw.
+- **Hydra KLL cells and seeded tumbling KLL windows toss their own
+  compaction coins.** Hydra cell `i` restarts its coin at the `i`-th
+  SplitMix64 output from the prototype's coin state, and window `w` of a
+  `TumblingWindow<Kll>` with `KllConfig.seed = Some(seed)` at the `w`-th
+  output from `seed`. Sketches sharing one coin sequence add their compaction
+  errors coherently: merging 4 to 16 of them raised the RMS rank error at the
+  median 1.31x over independent coins. The same seed and stream still give the
+  same bytes.
 
 ### Added
 

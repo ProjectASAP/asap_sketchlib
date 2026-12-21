@@ -22,6 +22,7 @@
 
 use crate::Vector2D;
 use crate::input::{HydraCounter, HydraQuery};
+use crate::kll::index_seed;
 use crate::{DataInput, HYDRA_SEED_INDEX, MatrixHash, hash_for_matrix_seeded};
 
 mod wire;
@@ -181,6 +182,16 @@ impl KeySchema {
     }
 }
 
+/// The counter of grid cell `index`: a clone of `prototype`, with a KLL
+/// coin restarted at `index_seed(prototype's coin state, index)`.
+fn cell_from(prototype: &HydraCounter, index: usize) -> HydraCounter {
+    let mut cell = prototype.clone();
+    if let HydraCounter::Kll(kll) = &mut cell {
+        kll.reseed(index_seed(kll.coin_state().0, index as u64));
+    }
+    cell
+}
+
 #[derive(Clone, Debug)]
 /// Sketch grid for subpopulation queries.
 pub struct Hydra {
@@ -214,15 +225,14 @@ impl Hydra {
     {
         let labels: Vec<String> = schema.into_iter().map(Into::into).collect();
         let schema = KeySchema::try_from(labels)?;
-        let mut h = Hydra {
+        let cells = Vector2D::from_fn(rows, cols, |r, c| cell_from(&prototype, r * cols + c));
+        Ok(Hydra {
             rows,
             cols,
-            cells: Vector2D::unfilled(rows, cols),
-            prototype: prototype.clone(),
+            cells,
+            prototype,
             schema,
-        };
-        h.cells.fill(prototype);
-        Ok(h)
+        })
     }
 
     /// Key-column labels, in declaration order.
@@ -1259,6 +1269,32 @@ mod tests {
             card > 90.0 && card < 110.0,
             "Expected approx 100, got {card}"
         );
+    }
+
+    /// KLL cells built from one seeded prototype toss pairwise different
+    /// coins, and the same prototype seed gives the same cells.
+    #[test]
+    fn kll_cells_toss_their_own_coins() {
+        let build = || {
+            let proto = HydraCounter::Kll(Kll::with_k_and_seed(200, 7));
+            Hydra::with_schema(2, 4, ["region"], proto).unwrap()
+        };
+        let coins = |h: &Hydra| -> Vec<(u64, u64, u32)> {
+            h.cells
+                .as_slice()
+                .iter()
+                .map(|cell| match cell {
+                    HydraCounter::Kll(kll) => kll.coin_state(),
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        let first = coins(&build());
+        let mut distinct = first.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), first.len(), "cells share a coin: {first:?}");
+        assert_eq!(first, coins(&build()));
     }
 
     #[test]

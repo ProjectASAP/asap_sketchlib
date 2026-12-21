@@ -1213,9 +1213,11 @@ fn hydra_hll_head_routes_records_to_the_right_cell() {
 #[test]
 fn hydra_kll_head_routes_records_to_the_right_cell() {
     let values = common::normal_f64(30_000, 500.0, 80.0, 4_640);
+    // At k = 20000 a cell holds over 60000 items before it compacts, so every
+    // cell is exact and the answer does not depend on its coin.
     assert_head_routes_to_the_right_cell(
         "KLL",
-        HydraCounter::Kll(Kll::with_k_and_seed(200, 4_641)),
+        HydraCounter::Kll(Kll::with_k_and_seed(20_000, 4_641)),
         30_000,
         4_630,
         move |i| DataInput::F64(values[i]),
