@@ -1001,7 +1001,7 @@ A `NaN` sample is legal: `update(f64::NAN)` is legal in memory and `total_cmp` g
 
 ### 3.14: KMV payload (`0x0e 0x00`)
 
-`Kmv` is the k-minimum-values distinct-count estimator: it hashes each key once and retains the `k` smallest 64-bit digests it has seen. The retention bound `k` is construction config and lives in the metadata, so the payload is the retained digests alone:
+`Kmv` is the k-minimum-values distinct-count estimator: it hashes each key once and retains the `k` smallest 64-bit digests it has seen. The retention bound `k` is construction config and lives in the metadata, so the payload is the retained digests alone. `k` is at least 2, the smallest bound the estimate `(k - 1) / U(k)` is defined at:
 
 | Pos | Field | Type | Notes |
 | ----- | ------- | ------ | ------- |

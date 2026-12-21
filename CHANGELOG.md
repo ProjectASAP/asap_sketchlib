@@ -222,6 +222,10 @@ signals a backwards-compatible change.
   `[10, 25]` returned 1. An interval no bucket overlaps returns `None`.
 - **`TopKHeap::theoretical_memory_bytes` and the WithHeap estimates saturate**
   at `usize::MAX` for shapes past the address space instead of overflowing.
+- **Breaking: KMV requires `k >= 2`.** `Kmv::new` panics below 2, and
+  `to_asapv1` / `from_asapv1` refuse such a `k`. The estimate `(k - 1) / U(k)`
+  was 0 for every non-empty stream at `k = 1`, and `estimate()` panicked at
+  `k = 0`.
 - **Decoded top-k heaps reserve as built ones do.** The ASAPv1 state
   decoders of `CountMinSketchWithHeap`, `CountSketchWithHeap`, `UnivMon`,
   `UnivMonTwoTier` and `Kmv` give the heap the slots a built heap with the

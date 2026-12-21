@@ -23,13 +23,6 @@ use proptest::prelude::*;
 
 /// Retention bounds small enough that a few hundred draws cross them.
 fn bound() -> impl Strategy<Value = usize> {
-    prop_oneof![Just(1usize), Just(2), Just(3), Just(8), Just(32)]
-}
-
-/// Bounds the estimate is defined over. At `k` of 1 the numerator `k - 1` is
-/// zero, so the estimate is zero for every non-empty stream and the laws
-/// relating it to the retained set do not hold.
-fn estimating_bound() -> impl Strategy<Value = usize> {
     prop_oneof![Just(2usize), Just(3), Just(8), Just(32)]
 }
 
@@ -38,7 +31,7 @@ fn estimating_bound() -> impl Strategy<Value = usize> {
 /// bound far behind.
 fn hash_stream(max: usize) -> impl Strategy<Value = Vec<u64>> {
     prop_oneof![
-        prop::collection::vec(0u64..2, 0..max),
+        prop::collection::vec(0u64..1, 0..max),
         prop::collection::vec(0u64..48, 0..max),
         prop::collection::vec(any::<u64>(), 0..max),
     ]
@@ -51,7 +44,7 @@ fn under_the_bound(max_distinct: usize) -> impl Strategy<Value = (usize, Vec<u64
         let distinct: Vec<u64> = set.into_iter().collect();
         let stream: Vec<u64> = distinct.iter().chain(distinct.iter()).copied().collect();
         (
-            (distinct.len() + 1)..=(max_distinct + 8),
+            (distinct.len() + 1).max(2)..=(max_distinct + 8),
             Just(distinct),
             Just(stream).prop_shuffle(),
         )
@@ -67,7 +60,7 @@ fn stream_and_permutation(max: usize) -> impl Strategy<Value = (Vec<u64>, Vec<u6
 /// are spaced `1 << 32` apart so that distinct values stay distinct in the
 /// f64 the estimator maps them into.
 fn two_full_streams() -> impl Strategy<Value = (usize, Vec<u64>, Vec<u64>)> {
-    estimating_bound()
+    bound()
         .prop_flat_map(|k| {
             (
                 Just(k),
@@ -88,7 +81,7 @@ fn two_full_streams() -> impl Strategy<Value = (usize, Vec<u64>, Vec<u64>)> {
 /// enough that the k-th minimum is a small hash; the third spans the 64-bit
 /// range.
 fn full_stream() -> impl Strategy<Value = (usize, Vec<u64>, u64)> {
-    estimating_bound().prop_flat_map(|k| {
+    bound().prop_flat_map(|k| {
         let hashes = prop_oneof![
             prop::collection::hash_set(0u64..64, k..k + 8),
             prop::collection::hash_set(0u64..(1 << 11), k..k + 8),
@@ -297,7 +290,7 @@ proptest! {
 
     #[test]
     fn the_estimate_never_falls_as_the_stream_runs(
-        k in estimating_bound(),
+        k in bound(),
         stream in hash_stream(300),
     ) {
         let mut sketch: Kmv = Kmv::new(k);

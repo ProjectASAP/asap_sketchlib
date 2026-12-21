@@ -103,9 +103,9 @@ impl<H: SketchHasher + HashProfile> Kmv<H> {
         let k = u32::try_from(self.k).map_err(|_| {
             RmpEncodeError::Syntax(format!("KMV k {} exceeds the u32 metadata field", self.k))
         })?;
-        if k == 0 {
+        if k < 2 {
             return Err(RmpEncodeError::Syntax(
-                "KMV k must be at least 1".to_string(),
+                "KMV k must be at least 2".to_string(),
             ));
         }
         let hashes = self.wire_hashes();
@@ -155,9 +155,9 @@ impl<H: SketchHasher + HashProfile> Kmv<H> {
                 "ASAPv1 KMV envelope: metadata mismatch".to_string(),
             ));
         }
-        if meta.k == 0 {
+        if meta.k < 2 {
             return Err(RmpDecodeError::Uncategorized(
-                "KMV k must be at least 1".to_string(),
+                "KMV k must be at least 2".to_string(),
             ));
         }
         let k = meta.k as usize;
@@ -416,7 +416,9 @@ mod tests {
     #[test]
     fn kmv_rejects_a_crafted_envelope() {
         let cases: Vec<(Vec<u8>, &str)> = vec![
-            (crafted(0, Vec::new()), "k must be at least 1"),
+            (crafted(0, Vec::new()), "k must be at least 2"),
+            (crafted(1, Vec::new()), "k must be at least 2"),
+            (crafted(1, vec![7]), "k must be at least 2"),
             (crafted(2, vec![1, 2, 3]), "3 hashes over a k of 2"),
             (crafted(4, vec![3, 1, 2]), "not strictly ascending"),
             (crafted(4, vec![1, 1, 2]), "not strictly ascending"),
@@ -489,21 +491,28 @@ mod tests {
     /// emits bytes it would read back as invalid.
     #[test]
     fn kmv_refuses_to_serialize_a_state_decode_would_reject() {
-        let empty: Kmv = Kmv::new(0);
-        assert!(empty.to_asapv1().is_err(), "a k of zero must not serialize");
+        for k in [0, 1] {
+            let small: Kmv = Kmv {
+                k,
+                retained_hashes: CommonHeap::new_max(k),
+                _hasher: PhantomData,
+            };
+            assert!(small.to_asapv1().is_err(), "a k of {k} must not serialize");
+        }
 
         let mut over: Kmv = Kmv {
-            k: 1,
+            k: 2,
             retained_hashes: CommonHeap::new_max(4),
             _hasher: PhantomData,
         };
         over.update_with_hash(3);
         over.update_with_hash(5);
+        over.update_with_hash(7);
         let problem = over
             .to_asapv1()
             .expect_err("a retained set past k must not serialize")
             .to_string();
-        assert!(problem.contains("2 hashes over a k of 1"), "got {problem}");
+        assert!(problem.contains("3 hashes over a k of 2"), "got {problem}");
     }
 
     /// `k` and the heap's bound are both public fields, so they can be set apart
@@ -525,7 +534,7 @@ mod tests {
         );
 
         let narrower: Kmv = Kmv {
-            k: 1,
+            k: 3,
             retained_hashes: CommonHeap::new_max(4),
             _hasher: PhantomData,
         };
@@ -534,7 +543,7 @@ mod tests {
             .expect_err("a k under the retained bound must not serialize")
             .to_string();
         assert!(
-            problem.contains("KMV k 1 disagrees with the retained bound 4"),
+            problem.contains("KMV k 3 disagrees with the retained bound 4"),
             "got {problem}"
         );
     }
