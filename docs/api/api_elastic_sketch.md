@@ -363,9 +363,8 @@ let _ = sk.estimate("flow".to_string());
   selectable.
 - `update_heavy_only` is lossy by design and does not keep the one-sided
   guarantee the rest of the API holds.
-- Under the OctoSketch runtime the one-sided guarantee needs
-  `OctoPartition::HashByKey`, the default. `RoundRobin` breaks it; see
-  Multi-core, below.
+- Under the OctoSketch runtime with `OctoPartition::RoundRobin`, every
+  parent resident reads through to the light layer; see Multi-core, below.
 - String-centric API (`String` in insert/query).
 - Lifecycle and parity differ from structured sketches.
 
@@ -392,13 +391,11 @@ flow than the worker did — `sketch.light` directly, and `absorb_evicted`.
 The flag and the keyed eviction go beyond §4.4's `<key, counter>` rule.
 `docs/api/api_octo.md`, "The Elastic eviction flag", describes the protocol.
 
-Route with `OctoPartition::HashByKey`, the default. The flag only reaches the
-parent alongside a heavy counter, so it closes the loop while a flow visits one
-worker. Under `RoundRobin` a flow reaches every worker, and one that is a
-stable unflagged resident on one while losing the bucket contest on another is
-seated at the parent unflagged over light-layer mass an unflagged bucket never
-reads: `estimate` comes back low. Measured counts are in `docs/api/api_octo.md`,
-"The Elastic eviction flag".
+The flag reaches the parent alongside a heavy counter, so it closes the loop
+while a flow visits one worker, as under `OctoPartition::HashByKey`, the
+default. Under `RoundRobin` the runtime calls `flows_span_workers` on the
+aggregator, which then seats every heavy message flagged, so `estimate` never
+comes back low. A caller driving an aggregator by hand calls it too.
 
 Keys are rendered with `flow_key_string`, and that rendering is what `estimate`
 must be asked for. See `docs/api/api_octo.md`.

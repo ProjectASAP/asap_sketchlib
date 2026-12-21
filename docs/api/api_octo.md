@@ -370,12 +370,10 @@ by the highest τ that worker has held, which is why
 `the_adaptive_controller_moves_tau_during_a_real_run` pin
 `workers · τ` and `workers · OCTO_MAX_PROMOTION_THRESHOLD` respectively.
 
-`RoundRobin` also costs `ElasticSketch` its one-sided guarantee: a flow that is
-a stable, unflagged resident on one worker while losing the bucket contest
-on another reaches the parent unflagged, over light-layer mass an
-unflagged bucket never reads, and `ElasticSketch::estimate` comes back low. See
-[The Elastic eviction flag](#the-elastic-eviction-flag). The mode is a
-whole-runtime setting, so no individual plan opts out of it.
+Under `RoundRobin` the runtime calls `OctoAggregator::flows_span_workers` on
+the parent, and `ElasticOctoAggregator` flags every resident so it reads
+through to the light layer. `ElasticSketch` stays one-sided; see
+[The Elastic eviction flag](#the-elastic-eviction-flag).
 
 ### OctoAdaptiveThreshold
 
@@ -599,29 +597,16 @@ seed 7; seeds 11 and 23 agree): 0.0167 at 1 worker, 0.0071 at 4 and
 0.0055 at 8, against 0.0067 for a single-threaded `ElasticSketch`, with no flow
 under-estimated at any width.
 
-**Where the flag stops closing the loop.** It closes it only while a flow
+**Flows that span workers.** The two rules close the loop while a flow
 visits one worker. Under `OctoPartition::RoundRobin` a flow can be a
 stable, unflagged resident on one worker and a perpetual loser of the
-bucket contest on another: the second worker's share of its mass goes out
-unkeyed as `ElasticDelta::Light`, the first worker's `Heavy` messages
-carry `eviction: false`, and the parent seats the flow unflagged over
-light counters it will never read. `ElasticSketch::estimate` then returns less than
-the true count, which is the one thing the sketch otherwise never does.
-Same stream and geometry as above, seed 7, over all 11,144 flows it
-contains rather than the top 200:
-
-| routing | workers | flows under-estimated | worst deficit |
-| --- | --- | --- | --- |
-| `HashByKey` | 1, 4, 8 | 0 | 0 |
-| `RoundRobin` | 1 | 0 | 0 |
-| `RoundRobin` | 4 | 384 | 55 |
-| `RoundRobin` | 8 | 406 | 75 |
-
-Seeds 11 and 23 put the `RoundRobin` counts at 390 and 401, and 400 and
-402, for 4 and 8 workers, and leave `HashByKey` at zero. `HashByKey`, the
-default, sends a flow to one worker and keeps the guarantee;
-`OctoConfig::partition` is set for the whole runtime, so a plan cannot ask
-for it on its own.
+bucket contest on another, whose share of its mass goes out unkeyed as
+`ElasticDelta::Light`. A RoundRobin `OctoRuntime` therefore calls
+`OctoAggregator::flows_span_workers` on the parent before the first delta,
+and `ElasticOctoAggregator` then seats every heavy message flagged: every
+resident reads through to the light layer, and no flow is under-estimated.
+A caller driving workers and an aggregator by hand calls
+`flows_span_workers` itself when one flow can reach several workers.
 
 ### Sharing a threshold across the fleet
 
