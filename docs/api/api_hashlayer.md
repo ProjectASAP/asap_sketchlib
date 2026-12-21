@@ -46,7 +46,7 @@ coordination:
 let hash = hash_for_matrix_seeded_generic::<MyHasher>(0, rows, cols, &input);
 cms_a.update_with_hash(&hash);
 cms_b.update_with_hash(&hash);
-hll.update_with_hash(hash.lower_64());
+hll.update_with_hash(HyperLogLog::<Classic>::canonical_hash(&input));
 ```
 
 `HashSketchEnsemble` wraps this pattern into a single structure that manages
@@ -57,6 +57,7 @@ uniform insert/query API.
 
 - `HashSketchEnsemble<H = DefaultXxHasher>` — the ensemble container, generic over the hasher.
 - `EnsembleSketch` — enum wrapping the sketch variants that can live inside an ensemble: `CountMinFast`, `CountSketchFast`, `HllErtl`, `HllClassic`, `HllHip`.
+- `EnsembleHash` — one input's hashes: `matrix`, the shared matrix hash, present when the ensemble holds a matrix sketch, and `canonical`, the hash a standalone HyperLogLog reads, present when it holds an HLL.
 
 ## Compatible Sketches
 
@@ -66,7 +67,7 @@ Only sketches with a prehashed insertion path are accepted:
 - `CountSketch<_, FastPath, _>` — Count (Count Sketch, fast path)
 - `HyperLogLog<Ertl>` / `HyperLogLog<Classic>` / `HyperLogLogHip`
 
-All matrix-backed sketches (CMS / `CountSketch`) in one ensemble must share the same hash layout (rows × cols dimensions). HLL sketches can coexist with them because they only consume the lower 64 bits of the shared hash.
+All matrix-backed sketches (CMS / `CountSketch`) in one ensemble must share the same hash layout (rows × cols dimensions). HLL sketches read the canonical hash a standalone HLL reads, computed once per insert beside the matrix hash, so an HLL in an ensemble holds the registers a standalone HLL fed the same keys holds, and the two merge.
 
 ## Construction
 
@@ -94,22 +95,22 @@ let ensemble = HashSketchEnsemble::<DefaultXxHasher>::new(vec![
 ## Hashing
 
 ```rust
-fn hash_input(&self, input: &DataInput) -> H::HashType
+fn hash_input(&self, input: &DataInput) -> EnsembleHash
 ```
 
-Computes the shared hash for an input using the ensemble's hash configuration and hasher `H`.
+Computes the hashes the ensemble's members read: the matrix hash under its layout and hasher `H` when it holds a matrix sketch, and the canonical hash when it holds an HLL. A hash computed before a `push` may lack the part a pushed sketch reads, and inserting it panics.
 
 ## Insertion
 
 ```rust
 fn update(&mut self, val: &DataInput)
-fn update_with_hash(&mut self, hash: &H::HashType)
+fn update_with_hash(&mut self, hash: &EnsembleHash)
 fn update_at(&mut self, indices: &[usize], val: &DataInput)
-fn update_at_with_hash(&mut self, indices: &[usize], hash: &H::HashType)
+fn update_at_with_hash(&mut self, indices: &[usize], hash: &EnsembleHash)
 fn update_batch(&mut self, values: &[DataInput])
-fn update_batch_with_hashes(&mut self, hashes: &[H::HashType])
+fn update_batch_with_hashes(&mut self, hashes: &[EnsembleHash])
 fn update_batch_at(&mut self, indices: &[usize], values: &[DataInput])
-fn update_batch_at_with_hashes(&mut self, indices: &[usize], hashes: &[H::HashType])
+fn update_batch_at_with_hashes(&mut self, indices: &[usize], hashes: &[EnsembleHash])
 ```
 
 `update` hashes once and fans out to all sketches. The `_at` variants target specific sketch indices. The `bulk_` variants accept slices for batch processing.
@@ -122,7 +123,7 @@ Frequency and cardinality queries are split because CMS/`CountSketch` and HLL an
 
 ```rust
 fn estimate(&self, index: usize, val: &DataInput) -> Result<f64, &'static str>
-fn estimate_with_hash(&self, index: usize, hash: &H::HashType) -> Result<f64, &'static str>
+fn estimate_with_hash(&self, index: usize, hash: &EnsembleHash) -> Result<f64, &'static str>
 ```
 
 Returns an error if the index is out of bounds or the sketch is not a frequency sketch.

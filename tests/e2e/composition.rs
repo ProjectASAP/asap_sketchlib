@@ -38,12 +38,9 @@ const STREAM_SEED: u64 = 0xC090_5101;
 /// - **matrix members** (`CountMinFast`, `CountSketchFast`) receive exactly the hash
 ///   their own fast path would have computed, so they must match a standalone
 ///   sketch *exactly*, key for key;
-/// - **HLL members** receive the low 64 bits of that shared matrix hash, not
-///   the canonical seed `HyperLogLog::update` uses. Two different hash
-///   functions land the same stream in different registers, so the ensemble's
-///   readings are equally accurate but not equal. They are held to their own
-///   cardinality bands, and to agreeing with the standalone readings within
-///   the two estimators' combined band.
+/// - **HLL members** receive the canonical hash `HyperLogLog::update` reads,
+///   so they too must match a standalone sketch exactly, and the shared
+///   reading is held to its cardinality band once.
 #[test]
 fn ensemble_members_match_standalone_sketches_fed_the_same_stream() {
     let stream = zipf_u64(N, DOMAIN, 1.1, STREAM_SEED);
@@ -100,25 +97,12 @@ fn ensemble_members_match_standalone_sketches_fed_the_same_stream() {
     cm_tally.assert_none("ensemble CountMinFast vs standalone", &context);
     cs_tally.assert_none("ensemble CountSketchFast vs standalone", &context);
 
-    // HLL members are deliberately *not* bit-identical to a standalone HLL.
-    // The ensemble feeds them the low 64 bits of the shared **matrix** hash
-    // (seed index 0), while `HyperLogLog::update` hashes with the canonical
-    // seed index. Two different hash functions land the same stream in
-    // different registers, so the two are equally accurate rather than equal —
-    // which is the point of sharing a hash, not a defect.
-    //
-    // What must hold is that the ensemble's readings sit in the same
-    // cardinality band as the standalone ones, and agree with them to within
-    // the sum of their sampling errors.
+    // HLL members read the canonical hash, so each equals its standalone
+    // twin exactly; the shared reading is held to its band as one trial.
     let distinct = truth.distinct();
     let register_spec = CardinalityConfidenceSpec::hll(14, 4.0);
     let hip_spec = CardinalityConfidenceSpec::hll_hip(14, 4.0);
-    // Trial units: the three ensemble members share **one** hash (the matrix
-    // hash at seed index 0) and the three standalone references share another
-    // (the canonical seed), so this is two draws of the randomness, not six.
-    // Each draw is scored as a single pass/fail over its three estimators.
-    let mut ensemble_ok = Vec::new();
-    let mut standalone_ok = Vec::new();
+    let mut out_of_band = Vec::new();
     for (idx, label, reference, spec) in [
         (2usize, "HllErtl", ref_ertl.estimate() as f64, register_spec),
         (
@@ -130,33 +114,22 @@ fn ensemble_members_match_standalone_sketches_fed_the_same_stream() {
         (4, "HllHip", ref_hip.estimate() as f64, hip_spec),
     ] {
         let got = ens.cardinality(idx).expect("hll cell");
-        if let Err(detail) = spec.check(got, distinct) {
-            ensemble_ok.push(format!("{label} (ensemble): {detail}"));
-        }
-        if let Err(detail) = spec.check(reference, distinct) {
-            standalone_ok.push(format!("{label} (standalone): {detail}"));
-        }
-        // Both estimate the same truth, so they cannot be further apart than
-        // their two bands allow.
-        let gap = (got - reference).abs() / distinct as f64;
-        assert!(
-            gap <= 2.0 * spec.tolerance(),
-            "ensemble {label} reads {got} while the standalone reads {reference}; the gap \
-             {gap:.5} exceeds the two estimators' combined band {:.5}. They use different \
-             hashes, so they need not be equal — but they must agree this closely. {context}",
-            2.0 * spec.tolerance()
+        assert_eq!(
+            got, reference,
+            "ensemble {label} reads {got} while the standalone reads {reference}. {context}"
         );
+        if let Err(detail) = spec.check(reference, distinct) {
+            out_of_band.push(format!("{label}: {detail}"));
+        }
     }
     let mut card_tally = Tally::default();
-    card_tally.record(ensemble_ok.is_empty(), || ensemble_ok.join("; "));
-    card_tally.record(standalone_ok.is_empty(), || standalone_ok.join("; "));
+    card_tally.record(out_of_band.is_empty(), || out_of_band.join("; "));
     card_tally.assert_independent_binomial(
-        "ensemble and standalone HLL members / cardinality bands",
+        "HLL members / cardinality bands",
         register_spec.per_check_failure(),
         &format!(
-            "{context}, distinct={distinct}; two trials — one per hash function \
-             (the ensemble's shared matrix hash, and the standalone canonical seed) — \
-             each scored over all three estimators reading it"
+            "{context}, distinct={distinct}; one trial, the canonical hash, scored over all \
+             three estimators reading it"
         ),
     );
 }
@@ -574,12 +547,9 @@ fn univmonq_multi_shard_merge_with_distinct_source_ids_covers_the_union() {
 ///
 /// - the matrix cell is handed exactly the hash its own fast path would have
 ///   computed, so it must match key for key, as an equality;
-/// - the HLL cell is handed the low 64 bits of that same matrix hash, not the
-///   canonical seed `HyperLogLog::update` uses. Two different hash functions
-///   put the same stream in different registers, so the cell is as accurate as
-///   the standalone sketch rather than equal to it: it is held to its own
-///   cardinality band, and to agreeing with the standalone reading inside the
-///   two estimators' combined band.
+/// - the HLL cell is handed the canonical hash `HyperLogLog::update` reads, so
+///   it must equal the standalone reading, which is held to its own
+///   cardinality band.
 mod documented_matrix {
     use super::common::inputs::{KeyInput, key_input};
     use super::*;
@@ -639,24 +609,18 @@ mod documented_matrix {
             &context,
         );
 
-        // The HLL cell against the truth and against its standalone instance.
+        // The HLL cell equals its standalone instance, which meets its band.
         let distinct = input.keys.iter().copied().collect::<HashSet<i64>>().len();
         let spec = CardinalityConfidenceSpec::hll(DOC_PRECISION, 4.0);
         let cell = ens.cardinality(1).expect("HllErtl cell");
         let standalone = reference_hll.estimate() as f64;
-        if let Err(detail) = spec.check(cell, distinct) {
-            panic!("ensemble HllErtl cell: {detail}. {context}");
-        }
+        assert_eq!(
+            cell, standalone,
+            "the ensemble HLL cell reads {cell} while the standalone reads {standalone}. {context}"
+        );
         if let Err(detail) = spec.check(standalone, distinct) {
             panic!("standalone HllErtl reference: {detail}. {context}");
         }
-        let gap = (cell - standalone).abs() / distinct as f64;
-        assert!(
-            gap <= 2.0 * spec.tolerance(),
-            "the ensemble HLL cell reads {cell} while the standalone reads {standalone}; \
-             the gap {gap:.5} exceeds their combined band {:.5}. {context}",
-            2.0 * spec.tolerance()
-        );
     }
 
     macro_rules! documented_ensemble_inputs {

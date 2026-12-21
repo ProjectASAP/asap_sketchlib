@@ -208,6 +208,14 @@ signals a backwards-compatible change.
 - **`CountMinSketch` Total is `AsIfBuiltOverUnion` in the capability
   table**, not `Exact`: with Nitro sampling enabled it is an unbiased
   estimate.
+- **Breaking: a HyperLogLog in a `HashSketchEnsemble` reads the canonical
+  hash.** New `EnsembleHash` carries the matrix hash and the canonical hash
+  a standalone HLL reads; `hash_input` returns it and every `*_with_hash`
+  method takes it. An HLL read the matrix hash's low 64 bits when the
+  ensemble held a matrix sketch and the canonical hash otherwise, so pushing a
+  matrix sketch mid-stream, or changing the matrix layout, moved it to another
+  hash: re-inserting the same 20,000 keys read back about 41,000, and two
+  ensembles' HLLs merged to double count.
 - **Breaking: `Bloom::dimensions_for` meets its target.** It returns
   `Option<(usize, usize)>`, widens the slices until the exact rate
   `(1 - (1 - 1/cols)^n)^rows` is at most the target, and returns `None` when

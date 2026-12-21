@@ -17,9 +17,10 @@
 //! * `HyperLogLog<Ertl>` / `HyperLogLog<Classic>` / `HyperLogLogHip`
 //!
 //! All matrix-backed sketches (CMS / Count) in one layer must agree on the
-//! same hash layout (determined by rows × cols dimensions).  HLL sketches can
-//! coexist with them because they only consume the lower 64 bits of the shared
-//! hash.
+//! same hash layout (determined by rows × cols dimensions). HLL sketches read
+//! the canonical hash a standalone HLL reads, computed once per insert beside
+//! the matrix hash, so an HLL holds the same registers inside an ensemble or
+//! out of it.
 //!
 //! # Querying
 //!
@@ -31,9 +32,9 @@
 //! * [`HashSketchEnsemble::cardinality`] — distinct-count estimate (HLL only).
 
 use crate::{
-    Classic, CountMinSketch, CountSketch, DataInput, DefaultXxHasher, Ertl, FastPath, HyperLogLog,
-    HyperLogLogHip, MatrixHash, MatrixHashLayout, SketchHasher, Vector1D,
-    hash_for_matrix_seeded_with_layout_generic, hash_layout_for_matrix,
+    Classic, CountMinSketch, CountSketch, DEFAULT_CANONICAL_SEED_INDEX, DataInput, DefaultXxHasher,
+    Ertl, FastPath, HyperLogLog, HyperLogLogHip, MatrixHash, MatrixHashLayout, SketchHasher,
+    Vector1D, hash_for_matrix_seeded_with_layout_generic, hash_layout_for_matrix, hash64_seeded,
     sketch_framework::sketch_catalog::{CountMinFastOps, CountSketchFastOps},
 };
 use std::marker::PhantomData;
@@ -59,6 +60,30 @@ impl HashConfig {
         H: SketchHasher<HashType = MatrixHash>,
     {
         hash_for_matrix_seeded_with_layout_generic::<H>(0, self.layout, self.rows, input)
+    }
+}
+
+/// One input's hashes for an ensemble: the matrix hash its matrix sketches
+/// read, present when it holds one, and the canonical hash its HyperLogLogs
+/// read, present when it holds one.
+#[derive(Clone, Debug)]
+pub struct EnsembleHash {
+    /// The shared matrix hash.
+    pub matrix: Option<MatrixHash>,
+    /// The canonical-seed 64-bit hash a standalone HyperLogLog reads.
+    pub canonical: Option<u64>,
+}
+
+impl EnsembleHash {
+    fn matrix(&self) -> &MatrixHash {
+        self.matrix
+            .as_ref()
+            .expect("a matrix sketch needs the hash of an ensemble holding one")
+    }
+
+    fn canonical(&self) -> u64 {
+        self.canonical
+            .expect("a HyperLogLog needs the hash of an ensemble holding one")
     }
 }
 
@@ -88,6 +113,13 @@ impl EnsembleSketch {
         }
     }
 
+    fn is_hll(&self) -> bool {
+        matches!(
+            self,
+            EnsembleSketch::HllErtl(_) | EnsembleSketch::HllClassic(_) | EnsembleSketch::HllHip(_)
+        )
+    }
+
     fn hash_config(&self) -> Option<HashConfig> {
         match self {
             EnsembleSketch::CountMinFast(s) => {
@@ -102,14 +134,15 @@ impl EnsembleSketch {
         }
     }
 
-    /// Inserts a precomputed hash into the sketch.
-    pub fn update_with_hash(&mut self, hash: &MatrixHash) {
+    /// Inserts a precomputed hash into the sketch. Panics when `hash` lacks
+    /// the part this sketch reads.
+    pub fn update_with_hash(&mut self, hash: &EnsembleHash) {
         match self {
-            EnsembleSketch::CountMinFast(sketch) => sketch.update_with_hash(hash),
-            EnsembleSketch::CountSketchFast(sketch) => sketch.update_with_hash(hash),
-            EnsembleSketch::HllErtl(hll) => hll.update_with_hash(hash.lower_64()),
-            EnsembleSketch::HllClassic(hll) => hll.update_with_hash(hash.lower_64()),
-            EnsembleSketch::HllHip(hll) => hll.update_with_hash(hash.lower_64()),
+            EnsembleSketch::CountMinFast(sketch) => sketch.update_with_hash(hash.matrix()),
+            EnsembleSketch::CountSketchFast(sketch) => sketch.update_with_hash(hash.matrix()),
+            EnsembleSketch::HllErtl(hll) => hll.update_with_hash(hash.canonical()),
+            EnsembleSketch::HllClassic(hll) => hll.update_with_hash(hash.canonical()),
+            EnsembleSketch::HllHip(hll) => hll.update_with_hash(hash.canonical()),
         }
     }
 
@@ -128,10 +161,12 @@ impl EnsembleSketch {
 
     /// Returns the frequency estimate for a key.
     /// `Some(f64)` for CMS / Count, `None` for HLL.
-    pub fn estimate_with_hash(&self, hash: &MatrixHash) -> Option<f64> {
+    pub fn estimate_with_hash(&self, hash: &EnsembleHash) -> Option<f64> {
         match self {
-            EnsembleSketch::CountMinFast(sketch) => Some(sketch.estimate_with_hash(hash)),
-            EnsembleSketch::CountSketchFast(sketch) => Some(sketch.estimate_with_hash(hash)),
+            EnsembleSketch::CountMinFast(sketch) => Some(sketch.estimate_with_hash(hash.matrix())),
+            EnsembleSketch::CountSketchFast(sketch) => {
+                Some(sketch.estimate_with_hash(hash.matrix()))
+            }
             EnsembleSketch::HllErtl(_)
             | EnsembleSketch::HllClassic(_)
             | EnsembleSketch::HllHip(_) => None,
@@ -202,6 +237,7 @@ where
 {
     sketches: Vector1D<EnsembleSketch>,
     hash_config: Option<HashConfig>,
+    holds_hll: bool,
     _hasher: PhantomData<H>,
 }
 
@@ -212,9 +248,11 @@ where
     /// Creates an ensemble from a list of compatible sketches.
     pub fn new(sketches: Vec<EnsembleSketch>) -> Result<Self, &'static str> {
         let hash_config = Self::validate_sketches(&sketches)?;
+        let holds_hll = sketches.iter().any(EnsembleSketch::is_hll);
         Ok(HashSketchEnsemble {
             sketches: Vector1D::from_vec(sketches),
             hash_config,
+            holds_hll,
             _hasher: PhantomData,
         })
     }
@@ -233,6 +271,7 @@ where
             }
             _ => {}
         }
+        self.holds_hll |= sketch.is_hll();
         self.sketches.push(sketch);
         Ok(())
     }
@@ -259,11 +298,12 @@ where
 
     /// Compute the shared hash for an input using this layer's hash
     /// configuration and hasher `H`.
-    pub fn hash_input(&self, input: &DataInput) -> H::HashType {
-        if let Some(cfg) = self.hash_config {
-            cfg.hash_for_input::<H>(input)
-        } else {
-            MatrixHash::Packed64(H::hash64_seeded(crate::DEFAULT_CANONICAL_SEED_INDEX, input))
+    pub fn hash_input(&self, input: &DataInput) -> EnsembleHash {
+        EnsembleHash {
+            matrix: self.hash_config.map(|cfg| cfg.hash_for_input::<H>(input)),
+            canonical: self
+                .holds_hll
+                .then(|| hash64_seeded(DEFAULT_CANONICAL_SEED_INDEX, input)),
         }
     }
 
@@ -279,7 +319,7 @@ where
     }
 
     /// Insert a pre-computed hash into every sketch in the layer.
-    pub fn update_with_hash(&mut self, hash: &H::HashType) {
+    pub fn update_with_hash(&mut self, hash: &EnsembleHash) {
         crate::analytics::ops::add(self.sketches.len());
         for i in 0..self.sketches.len() {
             self.sketches[i].update_with_hash(hash);
@@ -298,7 +338,7 @@ where
     }
 
     /// Insert a pre-computed hash into the sketches at `indices` only.
-    pub fn update_at_with_hash(&mut self, indices: &[usize], hash: &H::HashType) {
+    pub fn update_at_with_hash(&mut self, indices: &[usize], hash: &EnsembleHash) {
         for &idx in indices {
             if idx < self.sketches.len() {
                 crate::analytics::ops::add(1);
@@ -315,7 +355,7 @@ where
     }
 
     /// Insert a batch of pre-computed hashes into every sketch in the layer.
-    pub fn update_batch_with_hashes(&mut self, hashes: &[H::HashType]) {
+    pub fn update_batch_with_hashes(&mut self, hashes: &[EnsembleHash]) {
         for hash in hashes {
             self.update_with_hash(hash);
         }
@@ -329,7 +369,7 @@ where
     }
 
     /// Insert a batch of pre-computed hashes into the sketches at `indices` only.
-    pub fn update_batch_at_with_hashes(&mut self, indices: &[usize], hashes: &[H::HashType]) {
+    pub fn update_batch_at_with_hashes(&mut self, indices: &[usize], hashes: &[EnsembleHash]) {
         for hash in hashes {
             self.update_at_with_hash(indices, hash);
         }
@@ -356,7 +396,7 @@ where
     pub fn estimate_with_hash(
         &self,
         index: usize,
-        hash: &H::HashType,
+        hash: &EnsembleHash,
     ) -> Result<f64, &'static str> {
         if index >= self.sketches.len() {
             return Err("index out of bounds");

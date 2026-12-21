@@ -246,7 +246,7 @@ proptest! {
     // ===== A member holds what a bare sketch of its type holds =====
 
     #[test]
-    fn a_frequency_member_answers_what_a_bare_sketch_fed_the_same_stream_answers(
+    fn every_member_answers_what_a_bare_sketch_fed_the_same_stream_answers(
         (rows, pool) in geometry(),
         members in mixed_members(3),
         stream in keys(120),
@@ -257,9 +257,6 @@ proptest! {
 
         let probes = probes(&stream);
         for (i, kind) in members.iter().enumerate() {
-            if !kind.answers_frequency() {
-                continue;
-            }
             prop_assert_eq!(
                 layer_answers(&layer, i, *kind, &probes),
                 bare[i].answers(&probes),
@@ -371,11 +368,8 @@ proptest! {
         prefix in keys(60),
         suffix in keys(60),
     ) {
-        // A layer with no matrix member yet hashes at the canonical seed and
-        // takes its layout from the first matrix sketch pushed into it, which
-        // moves the HLL members already there; a layer whose layout is
-        // already fixed moves nobody.
-        let fixed = members.iter().any(|k| k.answers_frequency());
+        // A push moves no member already in the layer: matrix members keep
+        // their layout and HLL members their canonical hash.
         let width = cols_at(&pool, members.len());
         let mut pushed = layer_of(&members, rows, &pool);
         let mut untouched = layer_of(&members, rows, &pool);
@@ -396,14 +390,12 @@ proptest! {
 
         let whole: Vec<u64> = prefix.iter().chain(&suffix).copied().collect();
         let probes = probes(&whole);
-        if fixed {
-            for (i, kind) in members.iter().enumerate() {
-                prop_assert_eq!(
-                    layer_answers(&pushed, i, *kind, &probes),
-                    layer_answers(&untouched, i, *kind, &probes),
-                    "member {} ({:?}) moved by a {:?} pushed mid-stream", i, kind, extra
-                );
-            }
+        for (i, kind) in members.iter().enumerate() {
+            prop_assert_eq!(
+                layer_answers(&pushed, i, *kind, &probes),
+                layer_answers(&untouched, i, *kind, &probes),
+                "member {} ({:?}) moved by a {:?} pushed mid-stream", i, kind, extra
+            );
         }
 
         if extra.answers_frequency() {
