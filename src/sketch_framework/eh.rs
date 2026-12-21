@@ -12,6 +12,27 @@ mod wire;
 
 const MASS_EPSILON: f64 = 1e-9;
 
+/// The first and last of `len` time-ordered bucket spans that overlap
+/// `[t1, t2]`, the first moved one later when `t1` lies past its midpoint and
+/// the next one overlaps too. `None` when no span overlaps.
+pub(crate) fn overlapping_buckets(
+    len: usize,
+    span: impl Fn(usize) -> (u64, u64),
+    t1: u64,
+    t2: u64,
+) -> Option<(usize, usize)> {
+    let from = (0..len).find(|&i| span(i).1 >= t1)?;
+    let to = (0..len).rev().find(|&i| span(i).0 <= t2)?;
+    if from > to {
+        return None;
+    }
+    let (min, max) = span(from);
+    if min < t1 && t1 - min > max - t1 && from < to {
+        return Some((from + 1, to));
+    }
+    Some((from, to))
+}
+
 #[derive(Clone, Debug)]
 /// One EH bucket with its sketch payload and time range.
 pub struct EhBucket {
@@ -250,41 +271,23 @@ impl ExponentialHistogram {
         self.payload.len()
     }
 
-    /// Merges buckets overlapping the requested interval. Returns `None` when
-    /// the payload is empty, and when two of the covered buckets refuse to
-    /// merge rather than handing back a partial answer.
+    /// Merges the buckets overlapping `[t1, t2]`, the first skipped when `t1` lies
+    /// past its midpoint; with no overlap, the prototype's empty sketch. `None`
+    /// when the payload is empty or two covered buckets refuse to merge.
     pub fn query_interval(&self, t1: u64, t2: u64) -> Option<EhBucketSketch> {
         if self.payload.is_empty() {
             return None;
         }
 
-        let mut from_volume = 0;
-        let mut to_volume = 0;
-
         crate::analytics::ops::add(self.payload.len() + 4);
-        for (i, vol) in self.payload.iter().enumerate() {
-            if t1 >= vol.min_time && t1 <= vol.max_time {
-                from_volume = i;
-            }
-            if t2 >= vol.min_time && t2 <= vol.max_time {
-                to_volume = i;
-            }
-        }
-
-        if t2 > self.payload[self.payload.len() - 1].max_time {
-            to_volume = self.payload.len() - 1;
-        }
-        if t1 < self.payload[0].min_time {
-            from_volume = 0;
-        }
-        let from_min_diff = t1.abs_diff(self.payload[from_volume].min_time);
-        let from_max_diff = t1.abs_diff(self.payload[from_volume].max_time);
-        if from_min_diff > from_max_diff && from_volume + 1 < self.payload.len() {
-            from_volume += 1;
-        }
-        if to_volume >= self.payload.len() {
-            to_volume = self.payload.len() - 1;
-        }
+        let Some((from_volume, to_volume)) = overlapping_buckets(
+            self.payload.len(),
+            |i| (self.payload[i].min_time, self.payload[i].max_time),
+            t1,
+            t2,
+        ) else {
+            return Some(self.prototype.clone());
+        };
         #[cfg(feature = "op-count")]
         crate::analytics::ops::add(self.payload[from_volume].bucket.cells());
         if from_volume < to_volume {

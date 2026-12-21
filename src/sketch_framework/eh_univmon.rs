@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 
 use crate::common::heap::DEFAULT_HEAP_SIZE;
+use crate::sketch_framework::eh::overlapping_buckets;
 use crate::sketch_framework::univmon::UnivMonPool;
 use crate::{DataInput, OwnedDataInput, UnivMon};
 
@@ -337,72 +338,22 @@ impl ExponentialHistogramUnivMon {
             return None;
         }
 
-        let mut from_bucket: usize = 0;
-        let mut to_bucket: usize = 0;
         crate::analytics::ops::add(2 * total + 6);
-
-        // Search sketch buckets
-        for (i, bucket) in self.sketch_buckets.iter().enumerate() {
-            if t1 >= bucket.min_time && t1 <= bucket.max_time {
-                from_bucket = i;
-                break;
+        let span = |i: usize| {
+            if i < s_count {
+                let b = &self.sketch_buckets[i];
+                (b.min_time, b.max_time)
+            } else {
+                let b = &self.exact_buckets[i - s_count];
+                (b.min_time, b.max_time)
             }
-        }
-        for (i, bucket) in self.sketch_buckets.iter().enumerate() {
-            if t2 >= bucket.min_time && t2 <= bucket.max_time {
-                to_bucket = i;
-                break;
-            }
-        }
-
-        // Search map buckets (may override sketch results)
-        for (i, bucket) in self.exact_buckets.iter().enumerate() {
-            if t1 >= bucket.min_time && t1 <= bucket.max_time {
-                from_bucket = i + s_count;
-                break;
-            }
-        }
-        for (i, bucket) in self.exact_buckets.iter().enumerate() {
-            if t2 >= bucket.min_time && t2 <= bucket.max_time {
-                to_bucket = i + s_count;
-                break;
-            }
-        }
-
-        // Edge cases
-        if m_count > 0 && t2 > self.exact_buckets[m_count - 1].max_time {
-            to_bucket = m_count - 1 + s_count;
-        }
-        if (s_count > 0 && t1 < self.sketch_buckets[0].min_time)
-            || (s_count == 0 && m_count > 0 && t1 < self.exact_buckets[0].min_time)
-        {
-            from_bucket = 0;
-        }
-
-        // Snap from_bucket forward if t1 is closer to max_time of the bucket
-        if from_bucket < s_count {
-            let b = &self.sketch_buckets[from_bucket];
-            if t1.abs_diff(b.min_time) > t1.abs_diff(b.max_time) && from_bucket + 1 < total {
-                from_bucket += 1;
-            }
-        } else if from_bucket >= s_count && from_bucket - s_count < m_count {
-            let mi = from_bucket - s_count;
-            let b = &self.exact_buckets[mi];
-            if t1.abs_diff(b.min_time) > t1.abs_diff(b.max_time) && from_bucket + 1 < total {
-                from_bucket += 1;
-            }
-        }
-
-        // Clamp indices
-        if from_bucket >= total {
-            from_bucket = total - 1;
-        }
-        if to_bucket >= total {
-            to_bucket = total - 1;
-        }
-        if from_bucket > to_bucket {
-            to_bucket = from_bucket;
-        }
+        };
+        let Some((from_bucket, to_bucket)) = overlapping_buckets(total, span, t1, t2) else {
+            return Some(EhUnivMonQueryResult::Exact {
+                counts: HashMap::new(),
+                total_weight: 0,
+            });
+        };
 
         // Three cases
         if to_bucket < s_count {
@@ -573,6 +524,28 @@ impl ExponentialHistogramUnivMon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An interval lying between buckets, or ending on a timestamp several
+    /// buckets share, merges exactly the buckets it overlaps.
+    #[test]
+    fn query_interval_merges_the_buckets_it_overlaps() {
+        let mut eh = ExponentialHistogramUnivMon::with_defaults(100, 1_000_000);
+        for t in [10, 20, 30, 40] {
+            eh.update_weighted(t, &DataInput::I64(7), 1);
+        }
+        let l1 = |eh: &ExponentialHistogramUnivMon, a, b| {
+            eh.query_interval(a, b).expect("fed").estimate_l1()
+        };
+        assert_eq!(l1(&eh, 35, 40), 1.0);
+        assert_eq!(l1(&eh, 10, 25), 2.0);
+        assert_eq!(l1(&eh, 41, 50), 0.0);
+
+        let mut tied = ExponentialHistogramUnivMon::with_defaults(100, 1_000_000);
+        for _ in 0..3 {
+            tied.update_weighted(5, &DataInput::I64(7), 1);
+        }
+        assert_eq!(l1(&tied, 5, 5), 3.0);
+    }
 
     #[test]
     fn basic_insertion_and_query() {
