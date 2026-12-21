@@ -68,16 +68,19 @@ let _ = sk.samples();
 
 ## Accuracy
 
-This is **priority (bottom-k) sampling**: each update draws an independent
-uniform 64-bit priority and the list is truncated to the smallest
-`ceil(total_seen * sample_rate)` priorities. Two consequences:
+This is **Bernoulli sampling**: each update draws an independent uniform
+64-bit priority and is kept exactly when the priority is below
+`sample_rate * 2^64`. Two consequences:
 
-- the retained size is `ceil(n * rate)` **exactly** — it is computed, never
-  sampled, so it has no band around it;
-- because the priorities are independent of the values, the retained set is a
-  uniform random sample **without replacement** of that size. A sample
-  statistic therefore carries the finite-population variance
-  `Var[mean] = (sigma_N^2 / m) * (N - m) / (N - 1)`.
+- the retained size is `Binomial(n, rate)`: mean `n * rate`, standard
+  deviation `sqrt(n * rate * (1 - rate))`;
+- given its size `m`, the retained set is a uniform random sample **without
+  replacement** of the `n` values, so a sample statistic carries the
+  finite-population variance `Var[mean] = (sigma_N^2 / m) * (N - m) / (N - 1)`.
+
+`merge` unions two samples, which is a sample of the combined stream at
+`rate` when the two drew from different seeds. `new` seeds from the OS; an
+`ExponentialHistogram` gives every bucket it opens its own seed.
 
 ## Caveats
 

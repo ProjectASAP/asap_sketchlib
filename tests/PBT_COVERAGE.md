@@ -548,18 +548,18 @@ No law names a priority. Values compared by `to_bits`, so `-0.0`, `0.0` and each
   - an unreadable input is not an arrival; `update_input == update`
 - retention
   - `samples()` is a sub-multiset of the stream; `len() <= total_seen()`
-  - `len() == ceil(total_seen * rate)` after every arrival
+  - a lower rate keeps a prefix of what a higher rate keeps, same seed and stream
   - rate 1.0: `samples() == stream` as a multiset
   - `sample_at(i) == samples()[i]`; `None` past the end
 - draws
   - same seed and stream: same samples, even with another sampler driven in between
-  - rank replay: a rate-1.0 run lists entries in draw order, giving each arrival's rank; replaying with those ranks, dropping the worst-ranked when overfull, reproduces the lower-rate run, order included
+  - a rate-1.0 run lists entries in draw order; a dropping rate keeps a prefix of it, order included
   - two seeds on a 128-value stream keep different halves
 - construction
   - a rate outside `(0, 1]` is refused by both constructors: `0.0`, `-0.0`, NaN, ±inf, `MAX`, `MIN`
 - merge
-  - `total_seen` adds; samples come from `a` or `b`; `len()` is the target for the combined stream
-  - each side's head kept in its own order; sides ranked against each other and dropped from the far end; sides told apart by sign
+  - `total_seen` adds; samples == the union of `a`'s and `b`'s as a multiset
+  - each side kept whole and in its own order; sides told apart by sign
   - `merge(a, b)` and `merge(b, a)` keep the same samples; distinct seeds, no ties
   - different rates: refused; samples and count unchanged
 - wire

@@ -83,7 +83,6 @@ fn canonical_order(a: &(u64, f64), b: &(u64, f64)) -> std::cmp::Ordering {
 }
 
 /// Rejects a rate outside `(0, 1]`, matching the constructor's own bound.
-/// A crafted rate must not reach `target_size`.
 fn check_sample_rate(sample_rate: f64) -> Result<(), String> {
     if sample_rate.is_finite() && sample_rate > 0.0 && sample_rate <= 1.0 {
         Ok(())
@@ -101,15 +100,14 @@ impl UniformSampling {
     /// emitted in the canonical order (ascending priority, ties by
     /// `total_cmp`), so a decoded sampler re-serializes byte-identically.
     ///
-    /// A sampler holding more entries than its own rate allows, or carrying a
+    /// A sampler holding more entries than updates it has seen, or carrying a
     /// rate outside `(0, 1]`, is an error rather than bytes that would be
     /// refused on decode.
     pub fn to_asapv1(&self) -> Result<Vec<u8>, RmpEncodeError> {
         check_sample_rate(self.sample_rate).map_err(RmpEncodeError::Syntax)?;
-        let target = Self::target_size(self.total_seen, self.sample_rate);
-        if self.entries.len() > target {
+        if self.entries.len() as u64 > self.total_seen {
             return Err(RmpEncodeError::Syntax(format!(
-                "ASAPv1 UniformSampling envelope: {} entries exceed the target size {target} for total_seen {}",
+                "ASAPv1 UniformSampling envelope: {} entries exceed total_seen {}",
                 self.entries.len(),
                 self.total_seen
             )));
@@ -166,10 +164,9 @@ impl UniformSampling {
         // The declared stream length never sizes an allocation: the entry
         // vector is built from `len(values)`, so a payload declaring
         // `total_seen = u64::MAX` with two samples costs two samples.
-        let target = Self::target_size(p.total_seen, meta.sample_rate);
-        if p.values.len() > target {
+        if p.values.len() as u64 > p.total_seen {
             return Err(RmpDecodeError::Uncategorized(format!(
-                "UniformSampling payload holds {} samples, above the target size {target} for total_seen {}",
+                "UniformSampling payload holds {} samples, above total_seen {}",
                 p.values.len(),
                 p.total_seen
             )));
@@ -358,7 +355,7 @@ mod tests {
         );
     }
 
-    /// A rate outside `(0, 1]` is rejected before it reaches `target_size`.
+    /// A rate outside `(0, 1]` is rejected.
     #[test]
     fn uniform_sampling_rejects_an_out_of_range_sample_rate() {
         let payload = UsPayload {

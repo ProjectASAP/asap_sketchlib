@@ -1431,27 +1431,25 @@ impl SamplingConfidenceSpec {
 }
 
 // ---------------------------------------------------------------------------
-// Priority (bottom-k) sampling
+// Bernoulli sampling
 // ---------------------------------------------------------------------------
 
 /// `UniformSampling`'s retention and sample-correctness model.
 ///
-/// The sampler draws an independent uniform 64-bit priority per update and
-/// retains the `m = ceil(n * rate)` entries of *smallest* priority. Two things
-/// follow, and they need very different acceptance rules:
+/// The sampler keeps each update independently with probability `rate`. Two
+/// things follow:
 ///
-/// - **Structural, exact:** `len() == ceil(total_seen * rate)` once anything has
-///   been seen (never a band — the truncation target is computed, not sampled),
-///   every retained value is one of the values fed in, and no value is retained
-///   more times than it was fed.
-/// - **Statistical:** because the priorities are i.i.d. and independent of the
-///   values, the retained set is a uniform sample of size `m` drawn **without
-///   replacement** from the `n` values seen. The sample mean of a numeric
-///   stream therefore has
+/// - **Size:** after `n` updates the sample holds `Binomial(n, rate)` items,
+///   mean `n * rate` and standard deviation `sqrt(n * rate * (1 - rate))`;
+///   at `rate = 1` it holds all `n`. Every retained value is one fed in, and
+///   none is retained more times than it was fed.
+/// - **Content:** given its size `m`, the sample is a uniform sample of `m`
+///   drawn **without replacement** from the `n` values seen, so the sample
+///   mean of a numeric stream has
 ///
 ///   ```text
-///     E[mean_hat]   = mu
-///     Var[mean_hat] = (sigma_N^2 / m) * (N - m) / (N - 1)
+///     E[mean_hat | m]   = mu
+///     Var[mean_hat | m] = (sigma_N^2 / m) * (N - m) / (N - 1)
 ///   ```
 ///
 ///   where `sigma_N^2` is the population variance with divisor `N` and the
@@ -1462,23 +1460,31 @@ impl SamplingConfidenceSpec {
 /// One seed is one draw of the whole priority sequence, so one sampler is one
 /// trial. Several statistics read off the same sampler are not independent.
 #[derive(Clone, Copy, Debug)]
-pub struct PrioritySampleSpec {
+pub struct BernoulliSampleSpec {
     pub rate: f64,
     pub z: f64,
 }
 
-impl PrioritySampleSpec {
+impl BernoulliSampleSpec {
     pub fn new(rate: f64, z: f64) -> Self {
         Self { rate, z }
     }
 
-    /// `ceil(n * rate)` — the retained size, exactly.
-    pub fn retained(&self, total_seen: u64) -> usize {
-        if total_seen == 0 {
-            0
-        } else {
-            ((total_seen as f64) * self.rate).ceil() as usize
-        }
+    /// `n * rate`, the expected sample size.
+    pub fn expected(&self, total_seen: u64) -> f64 {
+        total_seen as f64 * self.rate
+    }
+
+    /// `sqrt(n * rate * (1 - rate))`, the sample size's standard deviation.
+    pub fn size_sigma(&self, total_seen: u64) -> f64 {
+        (total_seen as f64 * self.rate * (1.0 - self.rate)).sqrt()
+    }
+
+    /// Whether a sample of `len` after `total_seen` updates lies within `z`
+    /// standard deviations of the expected size, half an item of rounding
+    /// included.
+    pub fn size_within_band(&self, len: usize, total_seen: u64) -> bool {
+        (len as f64 - self.expected(total_seen)).abs() <= self.z * self.size_sigma(total_seen) + 0.5
     }
 
     /// Standard deviation of the sample mean under sampling without

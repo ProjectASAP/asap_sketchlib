@@ -134,7 +134,7 @@ impl ExponentialHistogram {
 
         #[cfg(feature = "op-count")]
         crate::analytics::ops::add(self.prototype.cells());
-        let mut sketch = self.prototype.clone();
+        let mut sketch = self.prototype.spawn();
         update_fn(&mut sketch);
         let new_eh_vol = EhBucket {
             l2_mass: compute_l2_mass(&sketch),

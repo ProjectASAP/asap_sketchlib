@@ -105,7 +105,7 @@ One spec per *metric*, not per sketch, because the metric is what differs:
 | `RelativeQuantileSpec` + `DdRankConvention` | DDSketch relative value error | `α + ULP slack` vs the exact order statistic **of that implementation's own rank convention** |
 | `CardinalityConfidenceSpec` | HLL / KMV | `z · σ_rel`, σ derived exactly, the tail a normal approximation |
 | `SamplingConfidenceSpec` | Nitro | `z · sqrt(f(p·r(1−r) + (1−p)/p))`, `r = frac(1/p)` |
-| `PrioritySampleSpec` | `UniformSampling` | `len = ⌈n·rate⌉` exactly; `Var[mean] = (σ_N²/m)(N−m)/(N−1)` |
+| `BernoulliSampleSpec` | `UniformSampling` | `len ~ Binomial(n, rate)`, held to a `z` band; `Var[mean \| m] = (σ_N²/m)(N−m)/(N−1)` |
 
 ### The statistical unit is part of the spec
 
