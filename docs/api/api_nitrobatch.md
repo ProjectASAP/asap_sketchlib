@@ -22,10 +22,13 @@ fn with_target_and_seed(rate: f64, sk: S, seed: u64) -> Self
 
 Sampling is where all of Nitro's randomness lives: which updates reach the
 target sketch is drawn from the geometric skip distribution. `new` and
-`with_target` seed that RNG from the OS, so the admitted subset — and therefore
-every estimate — differs between runs. The `*_with_seed` forms make it a
-deterministic function of the input, which is what lets an accuracy bound be
-asserted reproducibly.
+`with_target` seed that RNG, and the cursor `update_batch_cached_step` reads
+the shared skip table from, from the OS, so the admitted subset — and
+therefore every estimate — differs between runs on both paths. The
+`*_with_seed` forms make it a deterministic function of the input, which is
+what lets an accuracy bound be asserted reproducibly; the cursor starts at an
+offset mixed from the seed, so nearby seeds read unrelated stretches of the
+table.
 
 ## Insert/Update
 
