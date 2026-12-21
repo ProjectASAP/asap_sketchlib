@@ -842,11 +842,20 @@ fn hydra_serde_round_trip_preserves_answers_for_every_counter() {
         (&[Some("eu"), None], HydraQuery::Entropy),
         (&[Some("eu"), None], HydraQuery::Cardinality),
     ];
+    // The wire emits each heap in descending-count order and the decoder
+    // re-seats it, so a G-sum adds the same terms in another order: equal up
+    // to float rounding, not bit for bit.
     let decoded_um = round_trip(&um);
-    assert_eq!(
+    let (decoded, original) = (
         probe_answers(&decoded_um, &um_probes),
         probe_answers(&um, &um_probes),
-        "UnivMon: answers changed across the wire"
+    );
+    assert!(
+        decoded
+            .iter()
+            .zip(&original)
+            .all(|(d, o)| (d - o).abs() <= 1e-12 * o.abs()),
+        "UnivMon: answers changed across the wire: {decoded:?} vs {original:?}"
     );
 }
 
@@ -1223,6 +1232,10 @@ fn hydra_kll_head_routes_records_to_the_right_cell() {
     );
 }
 
+/// UnivMon cells count `(subpopulation, value)` pairs, not the bare values a
+/// standalone counter here is fed, so only L1, which does not hash the key,
+/// compares exactly. The pair-keyed routing check is the Hydra unit test
+/// `univmon_cells_count_each_subpopulation_s_own_pairs`.
 #[test]
 fn hydra_univmon_head_routes_records_to_the_right_cell() {
     let items = zipf_u64(30_000, 1000, 1.2, 4_660);
@@ -1232,7 +1245,7 @@ fn hydra_univmon_head_routes_records_to_the_right_cell() {
         30_000,
         4_650,
         move |i| DataInput::U32(items[i] as u32),
-        &[HydraQuery::L1Norm, HydraQuery::Cardinality],
+        &[HydraQuery::L1Norm],
     );
 }
 
@@ -1251,7 +1264,12 @@ fn hydra_univmon_head_subpopulation_metrics() {
         ["region", "service"],
         HydraCounter::UnivMon(UnivMon::new(32, 5, 256, 8)),
     )
-    .expect("two-column schema");
+    .expect("two-column schema")
+    // The bands below are the standard update's. The default one-layer
+    // update reads entropy off by up to +28% / -13% here, with 32-key heaps
+    // that the subpopulations overflow (`docs/api/api_hydra.md`).
+    .with_standard_update()
+    .expect("UnivMon cells");
     let mut truth: HashMap<Vec<Option<&str>>, FreqTruth> = HashMap::new();
 
     for (i, (region, service)) in keys.iter().enumerate() {

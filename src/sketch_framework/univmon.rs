@@ -335,12 +335,24 @@ impl UnivMon {
     where
         F: Fn(f64) -> f64,
     {
+        self.estimate_g_sum_of_keys(g, count_every_key, |_| true)
+    }
+
+    /// [`Self::estimate_g_sum`] over the heap keys `keep` accepts only: the
+    /// recurrence run on the substream of those keys, with the candidates
+    /// the heaps happen to hold. Keys of that substream the heaps evicted are
+    /// missing, so it can under-count, and it carries no error bound.
+    pub(crate) fn estimate_g_sum_of_keys<F, K>(&self, g: F, count_every_key: bool, keep: K) -> f64
+    where
+        F: Fn(f64) -> f64,
+        K: Fn(&OwnedDataInput) -> bool,
+    {
         crate::analytics::ops::add(1);
         if self.total_weight == 0 && !count_every_key {
             return 0.0;
         }
         if self.update_mode == UnivMonUpdateMode::Terminal {
-            return self.calc_terminal_g_sum(g, count_every_key);
+            return self.calc_terminal_g_sum(g, count_every_key, keep);
         }
 
         let counted = |count: i64| count_every_key || count > 0;
@@ -351,6 +363,9 @@ impl UnivMon {
 
         tmp = 0.0;
         for item in self.layer_heaps[self.layers - 1].heap() {
+            if !keep(&item.key) {
+                continue;
+            }
             let input = item.key.as_data_input();
             let count = self.layer_sketches[self.layers - 1].estimate(&input) as i64;
             if counted(count) {
@@ -362,6 +377,9 @@ impl UnivMon {
         for i in (0..(self.layers - 1)).rev() {
             tmp = 0.0;
             for item in self.layer_heaps[i].heap() {
+                if !keep(&item.key) {
+                    continue;
+                }
                 let input = item.key.as_data_input();
                 let count = self.layer_sketches[i].estimate(&input) as i64;
                 if counted(count) {
@@ -378,9 +396,10 @@ impl UnivMon {
         y[0]
     }
 
-    fn calc_terminal_g_sum<F>(&self, g: F, count_every_key: bool) -> f64
+    fn calc_terminal_g_sum<F, K>(&self, g: F, count_every_key: bool, keep: K) -> f64
     where
         F: Fn(f64) -> f64,
+        K: Fn(&OwnedDataInput) -> bool,
     {
         let (candidates, complete) = self.logical_terminal_candidates();
         let counted = |count: i64, threshold: i64| count_every_key || count > threshold;
@@ -397,7 +416,7 @@ impl UnivMon {
         let threshold = self.heavy_threshold(logical_l2[last], complete[last]);
         y[last] = candidates[last]
             .iter()
-            .filter(|(_, count)| counted(*count, threshold))
+            .filter(|(key, count)| keep(key) && counted(*count, threshold))
             .map(|(_, count)| g(*count as f64))
             .sum();
 
@@ -405,7 +424,7 @@ impl UnivMon {
             let threshold = self.heavy_threshold(logical_l2[level], complete[level]);
             let correction = candidates[level]
                 .iter()
-                .filter(|(_, count)| counted(*count, threshold))
+                .filter(|(key, count)| keep(key) && counted(*count, threshold))
                 .map(|(key, count)| {
                     let hash = (hash64_seeded_owned(UNIVMON_BOTTOM_LAYER_SEED_INDEX, key)
                         >> (level + 1))
@@ -467,6 +486,23 @@ impl UnivMon {
     pub fn estimate_l1(&self) -> f64 {
         crate::analytics::ops::add(1);
         self.total_weight as f64
+    }
+
+    /// Returns the estimated frequency of `key`: the Count Sketch estimate of
+    /// layer 0, which sees every key, in standard mode, and of the key's own
+    /// stratum, the only layer it reaches, in terminal mode.
+    pub fn estimate_frequency(&self, key: &DataInput) -> f64 {
+        let layer = if self.update_mode == UnivMonUpdateMode::Terminal {
+            self.bottom_layer_for(key)
+        } else {
+            0
+        };
+        self.layer_sketches[layer].estimate(key)
+    }
+
+    /// The update method this state was fed by, `Unset` while empty.
+    pub(crate) fn update_mode(&self) -> UnivMonUpdateMode {
+        self.update_mode
     }
 
     /// Returns the estimated L2 norm: layer 0's Count Sketch F2 estimate in

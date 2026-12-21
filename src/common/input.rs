@@ -286,7 +286,8 @@ impl Hash for OwnedDataInput {
 /// Query type for Hydra sketches.
 #[derive(Clone, Debug)]
 pub enum HydraQuery<'a> {
-    /// Query for frequency of a specific item (for CountMinSketch, CountSketch, etc.)
+    /// Query for frequency of a specific item (for CountMinSketch, CountSketch,
+    /// UnivMon)
     Frequency(DataInput<'a>),
     /// Query for quantile/CDF at a threshold (for KLL, DDSketch, etc.)
     Quantile(f64),
@@ -463,6 +464,9 @@ impl HydraCounter {
             (HydraCounter::Kll(kll), HydraQuery::Quantile(q)) => Ok(kll.quantile(*q)),
             (HydraCounter::Kll(kll), HydraQuery::Cdf(value)) => {
                 Ok(kll.cdf().normalized_rank(*value))
+            }
+            (HydraCounter::UnivMon(um), HydraQuery::Frequency(value)) => {
+                Ok(um.estimate_frequency(value))
             }
             (HydraCounter::UnivMon(um), HydraQuery::Cardinality) => Ok(um.estimate_cardinality()),
             (HydraCounter::UnivMon(um), HydraQuery::L1Norm) => Ok(um.estimate_l1()),

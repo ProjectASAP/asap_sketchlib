@@ -56,6 +56,7 @@ use crate::asapv1::kind::{
 use crate::asapv1::wire_key::exact_vec;
 use crate::common::hash::check_matrix_rows;
 use crate::input::HydraCounter;
+use crate::sketch_framework::univmon::UnivMonUpdateMode;
 use crate::sketch_framework::univmon::wire::{
     PyramidPayload, PyramidPayloadCarryingL2, UnivMonMetadata, univmon_metadata,
 };
@@ -171,6 +172,11 @@ struct HydraUnivMonMetadata {
     cell_cols: u32,
     cell_heap_size: u32,
     cell_key_type: String,
+    /// Whether the cells take the one-layer update. Written only when true;
+    /// absent, as in every grid written before the one-layer update
+    /// existed, means the standard update.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cell_one_layer_update: bool,
 }
 
 /// Builds the matrix-counter metadata from the hasher's [`HashProfile`], so the
@@ -242,6 +248,7 @@ fn hydra_univmon_metadata<H: HashProfile>(
     grid: &HydraGrid,
     shape: &UnivMonShape,
     cell_key_type: &str,
+    one_layer_update: bool,
 ) -> HydraUnivMonMetadata {
     HydraUnivMonMetadata {
         metadata_version: 1,
@@ -258,6 +265,7 @@ fn hydra_univmon_metadata<H: HashProfile>(
         cell_cols: shape.cols,
         cell_heap_size: shape.heap_size,
         cell_key_type: cell_key_type.to_string(),
+        cell_one_layer_update: one_layer_update,
     }
 }
 
@@ -839,8 +847,19 @@ impl Hydra {
                 ));
             }
         });
+        if let Some(cell) = cell_off_layout(self.cells.as_slice(), self.one_layer_update) {
+            return Err(encode_error(format!(
+                "ASAPv1 Hydra envelope: cell ({}, {}) was updated in the other layout than the grid's {}",
+                cell / self.cols,
+                cell % self.cols,
+                layout_name(self.one_layer_update)
+            )));
+        }
         let metadata = rmp_serde::to_vec_named(&hydra_univmon_metadata::<DefaultXxHasher>(
-            grid, &shape, key_type,
+            grid,
+            &shape,
+            key_type,
+            self.one_layer_update,
         ))?;
         let payload = pack_univmon_cells(key_type, &payloads)?;
         Ok(envelope::encode(kind::HYDRA_UNIVMON, &metadata, &payload))
@@ -866,6 +885,7 @@ impl Hydra {
                 cell_rows, cell_cols,
             )),
             schema: schema_of(&meta.schema)?,
+            one_layer_update: false,
         })
     }
 
@@ -889,6 +909,7 @@ impl Hydra {
                 cell_rows, cell_cols,
             )),
             schema: schema_of(&meta.schema)?,
+            one_layer_update: false,
         })
     }
 
@@ -976,6 +997,7 @@ impl Hydra {
             cells: sketches,
             prototype: HydraCounter::Hll(HyperLogLog::<Ertl>::default()),
             schema: schema_of(&meta.schema)?,
+            one_layer_update: false,
         })
     }
 
@@ -1022,6 +1044,7 @@ impl Hydra {
             cells: sketches,
             prototype: HydraCounter::Kll(Kll::new(meta.cell_k as usize, meta.cell_m as usize)),
             schema: schema_of(&meta.schema)?,
+            one_layer_update: false,
         })
     }
 
@@ -1058,6 +1081,7 @@ impl Hydra {
                 },
                 &shape,
                 &meta.cell_key_type,
+                meta.cell_one_layer_update,
             )
         {
             return Err(decode_error(
@@ -1097,6 +1121,16 @@ impl Hydra {
                 &envelope_bytes,
             )?));
         }
+        // The layout is the metadata's; every cell holding data must agree.
+        let one_layer_update = meta.cell_one_layer_update;
+        if let Some(cell) = cell_off_layout(&counters, one_layer_update) {
+            return Err(decode_error(format!(
+                "ASAPv1 Hydra envelope: cell ({}, {}) was updated in the other layout than the grid's {}",
+                cell / cols,
+                cell % cols,
+                layout_name(one_layer_update)
+            )));
+        }
         let mut counters = counters.into_iter();
         let sketches = Vector2D::from_fn(rows, cols, |_, _| {
             counters.next().expect("one counter per grid cell")
@@ -1112,7 +1146,29 @@ impl Hydra {
                 shape.layers as usize,
             )),
             schema: schema_of(&meta.schema)?,
+            one_layer_update,
         })
+    }
+}
+
+/// The first UnivMon cell holding data in the other update layout than
+/// `one_layer_update`, as an index into `cells`.
+fn cell_off_layout(cells: &[HydraCounter], one_layer_update: bool) -> Option<usize> {
+    let other = if one_layer_update {
+        UnivMonUpdateMode::Standard
+    } else {
+        UnivMonUpdateMode::Terminal
+    };
+    cells
+        .iter()
+        .position(|cell| matches!(cell, HydraCounter::UnivMon(u) if u.update_mode() == other))
+}
+
+fn layout_name(one_layer_update: bool) -> &'static str {
+    if one_layer_update {
+        "one-layer"
+    } else {
+        "standard"
     }
 }
 
@@ -1229,6 +1285,124 @@ mod tests {
                 .update(&KEYS[i % KEYS.len()], &value, None)
                 .expect("arity 2");
         }
+    }
+
+    /// A UnivMon grid whose cells count bare string keys, the `"string"`
+    /// key type of grids written before cells counted `(Q, m)` pairs. Every
+    /// third cell stays empty.
+    fn string_keyed_univmon_grid() -> Hydra {
+        let mut hydra = grid(HydraCounter::UnivMon(UnivMon::new(4, 2, 16, 3)))
+            .with_standard_update()
+            .expect("UnivMon cells");
+        let keys = ["alpha", "beta", "gamma", "delta"];
+        for (i, cell) in hydra.cells.as_mut_slice().iter_mut().enumerate() {
+            let HydraCounter::UnivMon(cell) = cell else {
+                unreachable!("UnivMon grid")
+            };
+            for j in 0..(i % 3) * 5 {
+                cell.update_weighted(&DataInput::Str(keys[j % 4]), 1);
+            }
+        }
+        hydra
+    }
+
+    /// A grid whose layout disagrees with its cells (one-layer, standard
+    /// cells) has no encoding, and a payload that says one-layer over
+    /// standard cells is rejected.
+    #[test]
+    fn hydra_univmon_layout_must_match_the_cells() {
+        let mut standard = string_keyed_univmon_grid();
+        let bytes = standard.to_asapv1().expect("serialize");
+        standard.one_layer_update = true;
+        assert!(
+            standard.to_asapv1().is_err(),
+            "one-layer grid over standard cells"
+        );
+
+        let (kind, metadata, payload) = envelope::split(&bytes).expect("split");
+        let mut meta: HydraUnivMonMetadata = from_slice(metadata).expect("metadata");
+        assert!(
+            !meta.cell_one_layer_update,
+            "a standard grid carries no flag"
+        );
+        meta.cell_one_layer_update = true;
+        let relabelled = envelope::encode(kind, &rmp_serde::to_vec_named(&meta).unwrap(), payload);
+        assert!(Hydra::from_asapv1(&relabelled).is_err());
+
+        // And the reverse: a standard grid over one-layer cells.
+        let mut one_layer = grid(HydraCounter::UnivMon(UnivMon::new(4, 2, 16, 3)));
+        feed(&mut one_layer, (0..40u64).map(|i| DataInput::U64(i % 7)));
+        let bytes = one_layer.to_asapv1().expect("serialize");
+        one_layer.one_layer_update = false;
+        assert!(
+            one_layer.to_asapv1().is_err(),
+            "standard grid over one-layer cells"
+        );
+        let (kind, metadata, payload) = envelope::split(&bytes).expect("split");
+        let mut meta: HydraUnivMonMetadata = from_slice(metadata).expect("metadata");
+        assert!(
+            meta.cell_one_layer_update,
+            "a one-layer grid carries the flag"
+        );
+        meta.cell_one_layer_update = false;
+        let relabelled = envelope::encode(kind, &rmp_serde::to_vec_named(&meta).unwrap(), payload);
+        assert!(Hydra::from_asapv1(&relabelled).is_err());
+    }
+
+    /// A grid written before cells counted `(Q, m)` pairs, here string keys
+    /// under the standard update, still decodes and answers its G-sums, but
+    /// once a new update adds `bytes` keys to its heaps it can no longer be
+    /// encoded: its cells mix key variants.
+    #[test]
+    fn an_old_bare_key_grid_reads_but_does_not_reencode_after_an_update() {
+        let written = string_keyed_univmon_grid();
+        let old = Hydra::from_asapv1(&written.to_asapv1().unwrap()).expect("old payloads decode");
+        let probe = [Some("x"), None];
+        // The whole-cell G-sums are the grid's own: equal to the grid as it
+        // was written, and L1 the median of its cells' exact totals.
+        for query in [
+            HydraQuery::L1Norm,
+            HydraQuery::L2Norm,
+            HydraQuery::Cardinality,
+        ] {
+            assert_eq!(
+                old.query_key(&probe, &query).unwrap(),
+                written.query_key(&probe, &query).unwrap(),
+                "{query}"
+            );
+        }
+        let (_, hash) = old.subkey_hash(&probe).unwrap();
+        let mut totals: Vec<f64> = (0..old.rows)
+            .map(|row| {
+                let col = old.cells.col_for_row(&hash, row);
+                old.cells[row][col].query(&HydraQuery::L1Norm).unwrap()
+            })
+            .collect();
+        totals.sort_by(f64::total_cmp);
+        assert_eq!(
+            old.query_key(&probe, &HydraQuery::L1Norm).unwrap(),
+            totals[old.rows / 2]
+        );
+        assert!(
+            totals[old.rows / 2] > 0.0,
+            "the probe reads cells holding data"
+        );
+        // No cell holds a `(Q, m)` key: top-k finds nothing, and a value the
+        // cells hold under its bare key reads about 0.
+        assert!(old.query_top_k(&probe, 4).unwrap().is_empty());
+        let frequency = old
+            .query_frequency(&probe, &DataInput::Str("alpha"))
+            .unwrap();
+        assert!(frequency.abs() < 1.0, "frequency {frequency}");
+        let mut updated = old.clone();
+        updated
+            .update(&["x", "y"], &DataInput::Str("alpha"), None)
+            .unwrap();
+        let problem = updated
+            .to_asapv1()
+            .expect_err("mixed key variants")
+            .to_string();
+        assert!(problem.contains("mix"), "{problem}");
     }
 
     fn cm_counter() -> HydraCounter {
@@ -1393,9 +1567,7 @@ mod tests {
     #[test]
     fn hydra_univmon_reads_string_keys_from_str_only() {
         use crate::asapv1::wire_key::WireBytes;
-        let mut hydra = grid(HydraCounter::UnivMon(UnivMon::new(4, 2, 16, 3)));
-        let keys = ["alpha", "beta", "gamma", "delta"];
-        feed(&mut hydra, (0..40).map(|i| DataInput::Str(keys[i % 4])));
+        let hydra = string_keyed_univmon_grid();
         let encoded = hydra.to_asapv1().expect("serialize");
         let (kind, metadata, payload) = envelope::split(&encoded).expect("split");
         let meta: HydraUnivMonMetadata = from_slice(metadata).expect("metadata");
@@ -1435,9 +1607,7 @@ mod tests {
     /// re-encodes under `0x07 0x05` byte-identically to the original.
     #[test]
     fn hydra_univmon_retired_kind_decodes_and_recomputes_l2() {
-        let mut hydra = grid(HydraCounter::UnivMon(UnivMon::new(4, 2, 16, 3)));
-        let keys = ["alpha", "beta", "gamma", "delta"];
-        feed(&mut hydra, (0..40).map(|i| DataInput::Str(keys[i % 4])));
+        let hydra = string_keyed_univmon_grid();
         let encoded = hydra.to_asapv1().expect("serialize");
         assert_envelope(&encoded, kind::HYDRA_UNIVMON);
         let (_, metadata, payload) = envelope::split(&encoded).expect("split");
@@ -1765,6 +1935,7 @@ mod tests {
                 },
                 &shape,
                 &base.cell_key_type,
+                base.cell_one_layer_update,
             )
         };
         let shape = || UnivMonShape {

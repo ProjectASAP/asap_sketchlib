@@ -248,11 +248,16 @@ impl SketchAlgorithm {
             Self::HydraHLL => (Some(MayOverlap), &[(Distinct, U)]),
             Self::HydraUnivMon => (
                 Some(Disjoint),
+                // Cells count `(Q, m)` pairs, so an item's frequency inside a
+                // subpopulation is a Count Sketch counter, which a merge adds
+                // exactly; top-k reads candidates from heaps a merge rebuilds.
                 &[
                     (Total, U),
                     (Distinct, U),
                     (FrequencyL2, U),
                     (FrequencyEntropy, A),
+                    (ItemFrequency, U),
+                    (TopK, A),
                 ],
             ),
             #[cfg(feature = "experimental")]
