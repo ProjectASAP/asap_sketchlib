@@ -228,7 +228,8 @@ impl<H: SketchHasher> CountSketchFold<H> {
     // -- Same-level merge ---------------------------------------------------
 
     /// Merge `other` into `self` without unfolding. Both must share the same
-    /// `full_cols`, `rows`, and `fold_level`.
+    /// `full_cols`, `rows`, and `fold_level`. The heap is rebuilt from both
+    /// sides' residents, rescored against the merged counters.
     pub fn merge_same_level(&mut self, other: &CountSketchFold<H>) {
         assert_eq!(self.rows, other.rows, "row count mismatch");
         assert_eq!(self.full_cols, other.full_cols, "full_cols mismatch");
@@ -446,10 +447,18 @@ impl<H: SketchHasher> CountSketchFold<H> {
 
     // -- Heap helpers -------------------------------------------------------
 
-    /// Re-query all heap items from `other` against `self` and update our heap.
+    /// Rebuilds the heap from both sides' residents, each scored against `self`.
     fn reconcile_heap_from(&mut self, other: &CountSketchFold<H>) {
-        for item in other.heap.heap() {
-            let key_ref = item.key.as_data_input();
+        let candidates: Vec<_> = self
+            .heap
+            .heap()
+            .iter()
+            .chain(other.heap.heap())
+            .map(|item| item.key.clone())
+            .collect();
+        self.heap.clear();
+        for key in candidates {
+            let key_ref = key.as_data_input();
             let est = self.estimate(&key_ref);
             self.heap.update(&key_ref, est);
         }
@@ -466,6 +475,31 @@ mod tests {
     use crate::test_utils::sample_zipf_u64;
     use crate::{CountSketch, OwnedDataInput, RegularPath, Vector2D};
     use std::collections::HashMap;
+
+    /// A same-level merge rescores both sides' residents: a key resident only
+    /// in `self` that the merge makes the heaviest stays in the heap.
+    #[test]
+    fn merge_same_level_rescores_both_heaps() {
+        let mut left = CountSketchFold::<DefaultXxHasher>::new(3, 1024, 2, 1);
+        let mut right = CountSketchFold::<DefaultXxHasher>::new(3, 1024, 2, 1);
+        let a = DataInput::U64(1);
+        let b = DataInput::U64(2);
+        for _ in 0..10 {
+            left.update(&a);
+        }
+        for _ in 0..100 {
+            right.update(&a);
+        }
+        for _ in 0..105 {
+            right.update(&b);
+        }
+        left.merge_same_level(&right);
+        let heap = left.heap().heap();
+        assert_eq!(heap.len(), 1);
+        assert_eq!(heap[0].key, OwnedDataInput::U64(1));
+        assert_eq!(heap[0].count, left.estimate(&a));
+        assert_eq!(left.estimate(&a), 110);
+    }
 
     // -- CountSketchFold basic tests -------------------------------------------------
 

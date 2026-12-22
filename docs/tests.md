@@ -491,6 +491,7 @@ The `FoldCell` and `FoldEntry` tests live here because both types are declared i
 
 | test_name | test_description | what_is_tested |
 | --- | --- | --- |
+| `merge_same_level_rescores_both_heaps` | A same-level merge rescores both sides' residents. | With heap size 1, `A` x10 on the left, `A` x100 then `B` x105 on the right, verifies the merged heap holds `A` at its merged estimate of 110. |
 | `cell_starts_empty` | A `FoldCell::Empty` answers every query without holding anything. | Verifies `entry_count()` is `0`, `is_empty()` is true, and `get(42)` is `0`. |
 | `cell_single_add` | The first insert seats one entry inline. | After `add(10, 5)` into an `Empty` cell, verifies `entry_count()` is `1`, `get(10)` is `5`, `get(11)` is `0`, and the cell matches `FoldCell::Single`. |
 | `cell_single_accumulates` | A repeat of the same `full_col` adds in place rather than upgrading. | After `add(10, 5)` then `add(10, 3)`, verifies `entry_count()` is still `1`, `get(10)` is `8`, and the cell still matches `FoldCell::Single`. |
@@ -544,6 +545,7 @@ The shared `FoldCell` and `FoldEntry` behaviour is covered by the cell tests in 
 
 | test_name | test_description | what_is_tested |
 | --- | --- | --- |
+| `merge_same_level_rescores_both_heaps` | A same-level merge rescores both sides' residents. | With heap size 1, `A` x10 on the left, `A` x100 then `B` x105 on the right, verifies the merged heap holds `A` at its merged estimate of 110. |
 | `count_sketch_fold_dimensions` | The fold level fixes the physical column count. | For `CountSketchFold::new(3, 4096, 4, 10)`, verifies `rows()` is `3`, `full_cols()` is `4096`, `fold_cols()` is `256` (`4096 / 2^4`), and `fold_level()` is `4`. |
 | `count_sketch_fold_level_zero_is_full` | `unfolded` builds a level-zero, full-width sketch. | For `CountSketchFold::unfolded(3, 1024, 10)`, verifies `fold_cols()` is `1024` and `fold_level()` is `0`. |
 | `count_sketch_fold_rejects_non_power_of_two` | A `full_cols` that is not a power of two is refused at construction. | Verifies `CountSketchFold::new(3, 1000, 0, 10)` panics with "full_cols must be a power of two". |

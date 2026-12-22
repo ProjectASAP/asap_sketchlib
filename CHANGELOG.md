@@ -197,6 +197,11 @@ signals a backwards-compatible change.
   `n` at `k = 200`). At `k = 200`, `n = 30000`, the
   fraction of sketches whose largest rank error over 99 quantiles exceeds
   `2.296 / k^0.9723` drops from 19.6% to 3.8%.
+- **`merge_same_level` rescores both heaps** on `CountMinSketchFold` and
+  `CountSketchFold`: the merged heap holds the top residents of both sides,
+  each scored against the merged counters, as `CountMinSketchWithHeap::merge`
+  does. Only `other`'s residents were rescored, so a key resident in `self`
+  kept its pre-merge count and could be evicted by a lighter one.
 - **Breaking: `CountMinSketchFold::new` and `CountSketchFold::new` panic
   for `full_cols` above 65536** (`MAX_FULL_COLS`). A full column is stored as
   `u16`, and a wider sketch folded distinct columns together.
