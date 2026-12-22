@@ -6,7 +6,7 @@ Status: `Unstable`
 
 ## Purpose
 
-Reservoir-like uniform sampler with merge support.
+Uniform sampler at a fixed rate with merge support.
 
 ## Type/Struct
 
@@ -84,6 +84,9 @@ This is **Bernoulli sampling**: each update draws an independent uniform
 
 ## Caveats
 
+- The sample can be empty after updates, with probability `(1 - rate)^n`: 11%
+  at `rate = 0.2`, `n = 10`. Check `is_empty()` before averaging `samples()`;
+  `total_seen()` is the exact number of updates either way.
 - Supports numeric inputs only in `update_input`.
 - Merge requires matching sampling rates.
 
