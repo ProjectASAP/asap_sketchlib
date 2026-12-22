@@ -887,9 +887,9 @@ A list of Count-Min, Count Sketch and HyperLogLog sketches that share one hash p
 `EnsembleParams` lists the sketches, with the counter bytes `c` of each Count-Min and Count Sketch, and names `index`, the one the query and error functions read.
 
 - Each sketch keeps its own bound, and a statement about several adds their `δ`, because they share a hash.
-- When the list holds a Count-Min or Count Sketch, its HyperLogLog reads a different hash than a standalone one, so the two do not merge.
+- Its HyperLogLogs read the canonical hash a standalone HyperLogLog reads, so the two merge.
 - Memory: `size_of::<Self>() + m·size_of::<EnsembleSketch>()` for `m` sketch slots, plus each boxed sketch's `size_of::<Inner>() + d·w·c` and each inline HyperLogLog's `mem_in − size_of::<Inner>()`, exact when the list was built at its length and its Count-Min and Count Sketch use `Vector2D` storage.
-- An update reads each sketch and updates it, `Σ(1 + U_in)`, and computes one hash when the sketches' slices fit in it.
+- An update reads each sketch and updates it, `Σ(1 + U_in)`, and computes the matrix hash once, plus the canonical hash once when the list holds a HyperLogLog.
 - A query reads the sketch at `index`, `1 + Q_in`.
 
 ## Tests

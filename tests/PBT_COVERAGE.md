@@ -134,15 +134,15 @@ Compared against: an exact `HashMap` count; each arrival adds its weight to exac
 
 ## ensemble.rs — 7
 
-Compared against: a bare sketch of the member's type on the same stream. The layer hashes once per insert from a cached layout; members decode Count-Min packed columns, Count column and sign bit, and HLL low 64 bits from that one hash. Member lists carry both matrix families and all three HLL variants.
+Compared against: a bare sketch of the member's type on the same stream. The layer hashes once per insert from a cached layout; members decode Count-Min packed columns and Count column and sign bit from that one hash, and HLL members read the canonical hash beside it. Member lists carry both matrix families and all three HLL variants.
 
 - member == bare sketch
-  - each frequency member == bare `CountMinSketch` / `CountSketch` of its geometry; widths cycle through a pool, so one layer mixes widths on one hash
+  - every member == bare sketch of its type: frequency members of their geometry (widths cycle through a pool, so one layer mixes widths on one hash), HLL members whatever the layout
   - no matrix member, hashing at `DEFAULT_CANONICAL_SEED_INDEX`: each HLL member == bare HLL
 - entry points
   - `hash_input` + `update_batch_with_hashes == insert`; `estimate_with_hash == estimate`
   - `update_batch_at(chosen, values)`: chosen members == fully fed, the rest == untouched
-  - a mid-stream `push` lands last and sees only the rest of the stream; with a matrix member already fixing the layout, existing members do not move
+  - a mid-stream `push` lands last and sees only the rest of the stream; existing members do not move
 - contract
   - `sketch_type()` names the family; `estimate` succeeds exactly for frequency members, `cardinality` exactly for the rest; any accessor at `index >= len()` fails
   - a matrix member of another row count: refused by `Layer::new` and by `push`; a refused `push` changes no answer

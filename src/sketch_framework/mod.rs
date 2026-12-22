@@ -29,7 +29,7 @@ pub use eh_bucket_sketch::EhBucketSketch;
 pub use eh_bucket_sketch::SketchNorm;
 
 pub mod hashlayer;
-pub use hashlayer::{EnsembleSketch, HashSketchEnsemble};
+pub use hashlayer::{EnsembleHash, EnsembleSketch, HashSketchEnsemble};
 
 pub mod sketch_catalog;
 
