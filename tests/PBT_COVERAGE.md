@@ -158,7 +158,7 @@ Compared against: the raw arrival stream, from which the window and each bucket'
   - retained contains the window; `|retained| - |window| <= oldest bucket size`
   - buckets tile the retained suffix: arrivals per bucket `== size`; `(min_time, max_time)` == first and last of its run; runs abut; `merge(all buckets) == CountMinSketch(suffix)`
   - `query_interval` on bucket boundaries == exactly those buckets' arrivals, cell for cell; no two arrivals share a timestamp
-  - `query_interval` on any `[t1, t2]`, ties and gaps included, holds every arrival of the buckets wholly inside and none of a bucket wholly outside
+  - `query_interval` on any `[t1, t2]`, ties and gaps included, holds every arrival of the buckets wholly inside and none of a bucket wholly outside; `None` exactly when no bucket overlaps
 - tumbling windows, vs the retained set from stream, width and `max_windows`
   - `closed_count() == min(elapsed periods, max_windows)`, empty periods included
   - `TumblingWindow<CountMinSketchFold>`, `TumblingWindow<CountSketchFold>`: `merge(retained windows)` flat counters == one sketch on the retained arrivals

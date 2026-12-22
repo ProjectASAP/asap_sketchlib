@@ -219,8 +219,7 @@ signals a backwards-compatible change.
   interval overlaps.** An endpoint between two buckets, or on a timestamp
   several buckets share, fell back to bucket 0 or the last match: with one
   arrival each at 10, 20, 30, 40, `[35, 40]` returned 4 arrivals and
-  `[10, 25]` returned 1. An interval no bucket overlaps returns an empty
-  sketch (the prototype's) and an empty exact result.
+  `[10, 25]` returned 1. An interval no bucket overlaps returns `None`.
 - **`TopKHeap::theoretical_memory_bytes` and the WithHeap estimates saturate**
   at `usize::MAX` for shapes past the address space instead of overflowing.
 - **Decoded top-k heaps reserve as built ones do.** The ASAPv1 state

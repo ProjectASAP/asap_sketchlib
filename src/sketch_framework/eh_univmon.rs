@@ -330,6 +330,8 @@ impl ExponentialHistogramUnivMon {
         }
     }
 
+    /// Merges the buckets of both tiers overlapping `[t1, t2]`, the first
+    /// skipped when `t1` lies past its midpoint. `None` when no bucket overlaps.
     pub fn query_interval(&self, t1: u64, t2: u64) -> Option<EhUnivMonQueryResult> {
         let s_count = self.sketch_buckets.len();
         let m_count = self.exact_buckets.len();
@@ -348,12 +350,7 @@ impl ExponentialHistogramUnivMon {
                 (b.min_time, b.max_time)
             }
         };
-        let Some((from_bucket, to_bucket)) = overlapping_buckets(total, span, t1, t2) else {
-            return Some(EhUnivMonQueryResult::Exact {
-                counts: HashMap::new(),
-                total_weight: 0,
-            });
-        };
+        let (from_bucket, to_bucket) = overlapping_buckets(total, span, t1, t2)?;
 
         // Three cases
         if to_bucket < s_count {
@@ -538,7 +535,8 @@ mod tests {
         };
         assert_eq!(l1(&eh, 35, 40), 1.0);
         assert_eq!(l1(&eh, 10, 25), 2.0);
-        assert_eq!(l1(&eh, 41, 50), 0.0);
+        assert!(eh.query_interval(41, 50).is_none());
+        assert!(eh.query_interval(21, 29).is_none());
 
         let mut tied = ExponentialHistogramUnivMon::with_defaults(100, 1_000_000);
         for _ in 0..3 {

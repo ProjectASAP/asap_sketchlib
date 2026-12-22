@@ -271,23 +271,21 @@ impl ExponentialHistogram {
         self.payload.len()
     }
 
-    /// Merges the buckets overlapping `[t1, t2]`, the first skipped when `t1` lies
-    /// past its midpoint; with no overlap, the prototype's empty sketch. `None`
-    /// when the payload is empty or two covered buckets refuse to merge.
+    /// Merges the buckets overlapping `[t1, t2]`, the first skipped when `t1`
+    /// lies past its midpoint. `None` when no bucket overlaps, or when two
+    /// covered buckets refuse to merge.
     pub fn query_interval(&self, t1: u64, t2: u64) -> Option<EhBucketSketch> {
         if self.payload.is_empty() {
             return None;
         }
 
         crate::analytics::ops::add(self.payload.len() + 4);
-        let Some((from_volume, to_volume)) = overlapping_buckets(
+        let (from_volume, to_volume) = overlapping_buckets(
             self.payload.len(),
             |i| (self.payload[i].min_time, self.payload[i].max_time),
             t1,
             t2,
-        ) else {
-            return Some(self.prototype.clone());
-        };
+        )?;
         #[cfg(feature = "op-count")]
         crate::analytics::ops::add(self.payload[from_volume].bucket.cells());
         if from_volume < to_volume {

@@ -300,7 +300,7 @@ proptest! {
     //
     // For any `[t1, t2]`, ties and gaps between buckets included, the answer
     // holds every arrival of the buckets lying wholly inside the interval and
-    // none of a bucket lying wholly outside it.
+    // none of a bucket lying wholly outside it; `None` exactly when none overlaps.
 
     #[test]
     fn exponential_histogram_interval_holds_its_inner_buckets_and_no_outer_one(
@@ -325,8 +325,9 @@ proptest! {
             .filter(|b| b.max_time >= t1 && b.min_time <= t2)
             .map(|b| b.size)
             .sum();
-        let answer = eh.query_interval(t1, t2).expect("a fed histogram answers");
-        let held = arrivals_in(&answer) as usize;
+        let answer = eh.query_interval(t1, t2);
+        prop_assert_eq!(answer.is_some(), overlapping > 0, "[{}, {}]", t1, t2);
+        let held = answer.map_or(0, |a| arrivals_in(&a) as usize);
         prop_assert!(
             inside <= held && held <= overlapping,
             "[{}, {}] holds {} arrivals, outside [{}, {}]", t1, t2, held, inside, overlapping

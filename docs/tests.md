@@ -1192,7 +1192,7 @@ Test file: [`src/sketch_framework/eh_univmon.rs`](../src/sketch_framework/eh_uni
 
 | test_name | test_description | what_is_tested |
 | --- | --- | --- |
-| `query_interval_merges_the_buckets_it_overlaps` | An interval between buckets, or on a shared timestamp, merges exactly the buckets it overlaps. | With one arrival each at `10, 20, 30, 40`, verifies `L1` is 1 over `[35, 40]`, 2 over `[10, 25]` and 0 over `[41, 50]`; with three arrivals at `5`, 3 over `[5, 5]`. |
+| `query_interval_merges_the_buckets_it_overlaps` | An interval between buckets, or on a shared timestamp, merges exactly the buckets it overlaps. | With one arrival each at `10, 20, 30, 40`, verifies `L1` is 1 over `[35, 40]`, 2 over `[10, 25]`, and `None` over `[41, 50]` and `[21, 29]`; with three arrivals at `5`, 3 over `[5, 5]`. |
 | `basic_insertion_and_query` | Basic insertion and query. | For updates `{(1,5),(2,3),(1,2)}` across `[100,102]`, verifies map-tier result with exact counts (`1->7`, `2->3`, `total=10`) plus `L1=10` and `cardinality=2`. |
 | `map_merge_bounds_volume` | Map merge bounds volume. | With `k=1` and 50 one-count updates, verifies merge policy bounds growth so `bucket_count < 50`. |
 | `promotion_creates_sketch_buckets` | Promotion creates sketch buckets. | Under small promotion thresholds and many distinct updates, verifies at least one map bucket is promoted (`sketch_buckets` becomes non-empty). |
