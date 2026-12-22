@@ -267,6 +267,14 @@ signals a backwards-compatible change.
   `TopKHeap` clones keep their source's slots and index buckets, and
   `merge_delta` on the WithHeap sketches refills the sketch's own heap, so
   both grow within `theoretical_memory_bytes`.
+- **Nitro skip schedules from nearby seeds and unseeded samplers are
+  independent.** `NitroBatch::with_target` seeds the skip-table cursor
+  `update_batch_cached_step` reads from the OS, as it does the live RNG; it
+  started at entry 0, so every unseeded sampler admitted the same positions.
+  `NitroBatch::with_target_and_seed` and `Nitro::with_seed` start the cursor
+  at a SplitMix64 mix of the seed rather than `seed % 65536`, under which
+  seeds `s` and `s + 1` replayed one schedule shifted by a draw.
+
 ### Added
 
 - **Checked f64 updates and heap rescoring for the Count-Min and Count Sketch

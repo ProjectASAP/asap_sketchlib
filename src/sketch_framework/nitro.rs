@@ -9,6 +9,7 @@
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng, rng};
 
+use crate::common::precompute_sample::table_offset;
 use crate::{
     CountMinSketch, CountSketch, DataInput, DefaultXxHasher, FastPath, FastPathHasher,
     LN_ONE_MINUS_U_TABLE, MatrixFastHash, Vector2D,
@@ -189,11 +190,14 @@ impl<S: NitroTarget> NitroBatch<S> {
 
     /// Wraps an existing target sketch with Nitro sampling.
     ///
-    /// The sampling RNG is seeded from the OS, so two runs over the same input
-    /// admit different subsets. Use [`NitroBatch::with_target_and_seed`] when
-    /// the result has to be reproducible.
+    /// The sampling RNG and the skip table cursor are seeded from the OS, so
+    /// two runs over the same input admit different subsets on both batch
+    /// paths. Use [`NitroBatch::with_target_and_seed`] when the result has to
+    /// be reproducible.
     pub fn with_target(rate: f64, sk: S) -> Self {
-        Self::build(rate, sk, new_small_rng())
+        let mut this = Self::build(rate, sk, new_small_rng());
+        this.idx = this.generator.random_range(0..SKIP_TABLE_LEN);
+        this
     }
 
     /// Wraps an existing target sketch with Nitro sampling driven by an
@@ -206,11 +210,9 @@ impl<S: NitroTarget> NitroBatch<S> {
     /// bound be asserted reproducibly instead of re-rolled on every run.
     pub fn with_target_and_seed(rate: f64, sk: S, seed: u64) -> Self {
         let mut this = Self::build(rate, sk, SmallRng::seed_from_u64(seed));
-        // `update_batch` draws its skips live from `generator`; `update_batch_cached_step`
-        // reads the shared table, so the seed has to move that cursor too. The
-        // table is a fixed stream of `ln(1 - u)` draws, so two far-apart
-        // offsets read disjoint stretches of it.
-        this.idx = (seed % SKIP_TABLE_LEN as u64) as usize;
+        // `update_batch_cached_step` reads the shared table, so the seed moves
+        // its cursor too, to an offset nearby seeds do not share.
+        this.idx = table_offset(seed);
         this
     }
 
@@ -458,6 +460,49 @@ mod tests {
     /// accuracy assertion built on it would be re-rolled every run.
     const NITRO_TEST_SEED: u64 = 0x0117_5EED;
 
+    fn cached_skips(mut nitro: NitroBatch<Vector2D<u32>>, n: usize) -> Vec<usize> {
+        (0..n)
+            .map(|_| {
+                nitro.cached_geometric();
+                nitro.to_skip
+            })
+            .collect()
+    }
+
+    /// Adjacent seeds read unrelated stretches of the skip table: neither
+    /// schedule is the other shifted by a few draws.
+    #[test]
+    fn adjacent_seeds_draw_unrelated_cached_schedules() {
+        for seed in [0u64, 1, 41, 1_000] {
+            let a = cached_skips(NitroBatch::with_seed(0.1, seed), 400);
+            let b = cached_skips(NitroBatch::with_seed(0.1, seed + 1), 400);
+            for shift in 0..8 {
+                assert_ne!(
+                    a[shift..300 + shift],
+                    b[..300],
+                    "seed {seed}, shift {shift}"
+                );
+                assert_ne!(
+                    b[shift..300 + shift],
+                    a[..300],
+                    "seed {seed}, shift {shift}"
+                );
+            }
+        }
+    }
+
+    /// Unseeded samplers start the cached schedule at independent offsets.
+    #[test]
+    fn unseeded_samplers_draw_different_cached_schedules() {
+        let a = cached_skips(NitroBatch::new(0.1), 300);
+        let b = cached_skips(NitroBatch::new(0.1), 300);
+        let c = cached_skips(NitroBatch::new(0.1), 300);
+        assert!(
+            a != b || b != c,
+            "three unseeded samplers drew one schedule"
+        );
+    }
+
     /// The cached path walks the shared skip table and wraps at its length.
     ///
     /// The cursor is private, so this is a unit test rather than an E2E one.
@@ -474,11 +519,12 @@ mod tests {
             CountMinSketch::<Vector2D<i32>, FastPath>::with_dimensions(3, 1024),
             0,
         );
-        assert_eq!(nitro.cursor(), 0, "seed 0 starts at entry 0");
+        let first = table_offset(0);
+        assert_eq!(nitro.cursor(), first, "seed 0 starts at its table offset");
         nitro.update_batch_cached_step(&data);
         // One table entry per drawn skip: the leading draw plus one per
         // admission, so roughly `n * p`.
-        let advanced = nitro.cursor();
+        let advanced = (nitro.cursor() + SKIP_TABLE_LEN - first) % SKIP_TABLE_LEN;
         let admissions = (data.len() as f64 * RATE) as usize;
         assert!(
             advanced >= admissions / 2 && advanced <= 2 * admissions,
@@ -486,11 +532,14 @@ mod tests {
         );
 
         // Starting near the end must wrap rather than run out of table.
-        let start = SKIP_TABLE_LEN - 8;
+        let seed = (0u64..)
+            .find(|&s| table_offset(s) >= SKIP_TABLE_LEN - 8)
+            .expect("some seed starts near the end");
+        let start = table_offset(seed);
         let mut wrapping = NitroBatch::with_target_and_seed(
             RATE,
             CountMinSketch::<Vector2D<i32>, FastPath>::with_dimensions(3, 1024),
-            start as u64,
+            seed,
         );
         assert_eq!(wrapping.cursor(), start);
         wrapping.update_batch_cached_step(&data);

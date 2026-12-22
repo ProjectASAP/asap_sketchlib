@@ -139,8 +139,8 @@ impl Nitro {
     }
 
     /// [`Nitro::new`] with both sources of randomness selected by
-    /// `seed`: the skip schedule starts at table offset `seed % table_len`,
-    /// and the rounding stream starts at `seed`.
+    /// `seed`: the skip schedule starts at a table offset derived from `seed`,
+    /// which nearby seeds do not share, and the rounding stream at `seed`.
     ///
     /// The unseeded constructor always starts at offset 0, so every sketch at
     /// a given rate admits the same subset; seeding is what makes a battery
@@ -178,7 +178,7 @@ impl Nitro {
             to_skip: 0,
             inv_ln_one_minus_p: inv_ln,
             delta: 0,
-            idx: seed.map_or(0, |s| (s % LN_ONE_MINUS_U_TABLE_LEN as u64) as usize),
+            idx: seed.map_or(0, crate::common::precompute_sample::table_offset),
             mask: LN_ONE_MINUS_U_TABLE_LEN - 1,
             rounding_state: match seed {
                 Some(0) | None => ROUNDING_SEED,
@@ -488,6 +488,7 @@ pub fn compute_median_inline_f64(values: &mut [f64]) -> f64 {
 #[cfg(test)]
 mod nitro_tests {
     use super::*;
+    use crate::common::precompute_sample::table_offset;
 
     /// Gaussian quantile for the distributional bands below. Two-sided failure
     /// 6.3e-5 per assertion.
@@ -732,13 +733,16 @@ mod nitro_tests {
         const ROWS: usize = 8;
         const UPDATES: usize = 4_000;
 
-        for (rate, start_cursor) in [
-            (0.5f64, 0usize),
+        let near_end = (0u64..)
+            .find(|&s| table_offset(s) >= LN_ONE_MINUS_U_TABLE_LEN - 4)
+            .expect("some seed starts near the end");
+        for (rate, seed) in [
+            (0.5f64, 0u64),
             (0.25, 0),
             // Starts close enough to the end that the run wraps the cursor.
-            (0.5, LN_ONE_MINUS_U_TABLE_LEN - 4),
+            (0.5, near_end),
         ] {
-            let seed = start_cursor as u64;
+            let start_cursor = table_offset(seed);
             let mut nitro = Nitro::with_seed(rate, seed);
             assert_eq!(
                 nitro.cursor(),
@@ -777,7 +781,7 @@ mod nitro_tests {
                  is never exercised"
             );
             // The run must have wrapped for the third case to mean anything.
-            if start_cursor > 0 {
+            if seed == near_end {
                 assert!(
                     nitro.cursor() < start_cursor,
                     "the cursor must have wrapped past the end of the table"

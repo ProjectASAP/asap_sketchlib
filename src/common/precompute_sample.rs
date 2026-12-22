@@ -16,6 +16,15 @@ use rand::{Rng, SeedableRng};
 /// `i` in `0..LN_ONE_MINUS_U_TABLE_LEN`.
 pub const LN_ONE_MINUS_U_TABLE_LEN: usize = 0x10000;
 
+/// The table offset a skip schedule seeded with `seed` starts at: the
+/// SplitMix64 finalizer of `seed`, so nearby seeds start far apart.
+pub(crate) fn table_offset(seed: u64) -> usize {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) as usize) & (LN_ONE_MINUS_U_TABLE_LEN - 1)
+}
+
 /// Fixed seed used to make the table reproducible across runs / versions.
 const SEED: u64 = 0xA5A0_5A71_B11B_C0DE_u64;
 
