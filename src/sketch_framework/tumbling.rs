@@ -113,7 +113,7 @@ pub struct KllConfig {
     /// [`TumblingWindow`] tosses its own coin, seeded from `seed` and `w`, so
     /// two processes running the same tumbling pipeline produce
     /// byte-identical sketches and no two windows share a coin sequence.
-    /// When `None`, every sketch is wall-clock seeded through [`Kll::new`]
+    /// When `None`, every sketch is seeded from the OS through [`Kll::new`]
     /// and cross-process agreement is not achievable.
     pub seed: Option<u64>,
 }
