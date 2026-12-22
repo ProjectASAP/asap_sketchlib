@@ -26,6 +26,15 @@ pub(crate) use wire::{
     validate_kll_payload,
 };
 
+/// The coin seed of sketch `index` in a family based at `base`: the
+/// `index`-th output of SplitMix64 started at `base`.
+pub(crate) fn index_seed(base: u64, index: u64) -> u64 {
+    let mut z = base.wrapping_add(index.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 pub(crate) const MAX_LEVELS: usize = 61;
 
 pub(crate) const CAPACITY_CACHE_LEN: usize = 20;

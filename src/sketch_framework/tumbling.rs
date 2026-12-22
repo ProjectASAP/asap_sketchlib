@@ -14,7 +14,7 @@
 use crate::DataInput;
 use crate::count_min_fold::CountMinSketchFold;
 use crate::count_sketch_fold::CountSketchFold;
-use crate::kll::Kll;
+use crate::kll::{Kll, index_seed};
 use crate::{UnivMonQ, UnivMonQConfig};
 
 // ---------------------------------------------------------------------------
@@ -41,6 +41,10 @@ pub trait TumblingWindowSketch: Clone + Sized {
 
     /// Reset to the empty state, preserving allocations where possible.
     fn tumbling_clear(&mut self);
+
+    /// Prepares a cleared sketch to hold window `window_id` of a manager
+    /// built from `config`; a no-op unless overridden.
+    fn tumbling_open_window(&mut self, _config: &Self::Config, _window_id: u64) {}
 
     /// Bytes this sketch holds, for [`TumblingWindow::memory_bytes`];
     /// `size_of::<Self>()` unless overridden.
@@ -105,12 +109,12 @@ pub struct KllConfig {
     pub k: usize,
     /// Minimum compactor size parameter.
     pub m: usize,
-    /// Optional seed for the compaction coin. When `Some`, every pool sketch
-    /// is built with [`Kll::with_seed`], so two processes running the
-    /// same tumbling pipeline produce byte-identical sketches — including
-    /// across window rotations, because `tumbling_clear` re-seeds from the
-    /// stored seed. When `None`, the legacy wall-clock-seeded [`Kll::new`]
-    /// path is used and cross-process agreement is not achievable.
+    /// Optional seed for the compaction coin. When `Some`, window `w` of a
+    /// [`TumblingWindow`] tosses its own coin, seeded from `seed` and `w`, so
+    /// two processes running the same tumbling pipeline produce
+    /// byte-identical sketches and no two windows share a coin sequence.
+    /// When `None`, every sketch is seeded from the OS through [`Kll::new`]
+    /// and cross-process agreement is not achievable.
     pub seed: Option<u64>,
 }
 
@@ -205,6 +209,12 @@ impl TumblingWindowSketch for Kll {
 
     fn tumbling_clear(&mut self) {
         self.clear();
+    }
+
+    fn tumbling_open_window(&mut self, config: &Self::Config, window_id: u64) {
+        if let Some(seed) = config.seed {
+            self.reseed(index_seed(seed, window_id));
+        }
     }
 
     fn tumbling_memory_bytes(&self) -> usize {
@@ -349,8 +359,9 @@ impl<S: TumblingWindowSketch> TumblingWindow<S> {
         pool_initial_size: usize,
     ) -> Self {
         assert!(window_size > 0, "window_size must be > 0");
-        let mut pool = SketchPool::new(pool_initial_size, config.clone());
-        let active = pool.take();
+        let mut pool = SketchPool::<S>::new(pool_initial_size, config.clone());
+        let mut active = pool.take();
+        active.tumbling_open_window(&config, 0);
         TumblingWindow {
             active,
             active_window_id: 0,
@@ -388,7 +399,9 @@ impl<S: TumblingWindowSketch> TumblingWindow<S> {
 
     /// Close the active window, push it to closed, evict if over limit.
     fn close_active(&mut self) {
-        let old_active = std::mem::replace(&mut self.active, self.pool.take());
+        let mut next = self.pool.take();
+        next.tumbling_open_window(&self.pool.config, self.active_window_id + 1);
+        let old_active = std::mem::replace(&mut self.active, next);
         crate::analytics::ops::add(1);
         self.closed.push(ClosedWindow {
             sketch: old_active,
@@ -1396,6 +1409,33 @@ mod tests {
             bytes_a, bytes_c,
             "different KllConfig seeds must produce different state"
         );
+    }
+
+    /// Every seeded window, recycled from the pool or fresh, opens with the
+    /// coin of `index_seed(seed, window_id)`, so no two windows share coins.
+    #[test]
+    fn kll_tumbling_windows_toss_their_own_coins() {
+        const SEED: u64 = 0x5EED_CAFE;
+        let config = KllConfig {
+            k: 200,
+            m: 8,
+            seed: Some(SEED),
+        };
+        let mut tw = TumblingWindow::<Kll>::new(10, 1, config, 2);
+        let mut opened = Vec::new();
+        for window in 0..6u64 {
+            let want = Kll::<f64>::with_seed(200, 8, index_seed(SEED, window)).coin_state();
+            assert_eq!(tw.active_sketch().coin_state(), want, "window {window}");
+            opened.push(want);
+            for t in window * 10..(window + 1) * 10 {
+                tw.update_weighted(t, &DataInput::F64(t as f64), 1);
+            }
+            tw.flush(window * 10);
+        }
+        assert!(tw.pool_total_allocated() < 6, "pool sketches were recycled");
+        opened.sort_unstable();
+        opened.dedup();
+        assert_eq!(opened.len(), 6, "two windows share a coin");
     }
 
     #[test]
