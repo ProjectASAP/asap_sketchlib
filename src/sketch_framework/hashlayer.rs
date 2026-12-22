@@ -300,11 +300,15 @@ where
     /// configuration and hasher `H`.
     pub fn hash_input(&self, input: &DataInput) -> EnsembleHash {
         EnsembleHash {
-            matrix: self.hash_config.map(|cfg| cfg.hash_for_input::<H>(input)),
+            matrix: self.matrix_hash(input),
             canonical: self
                 .holds_hll
                 .then(|| hash64_seeded(DEFAULT_CANONICAL_SEED_INDEX, input)),
         }
+    }
+
+    fn matrix_hash(&self, input: &DataInput) -> Option<MatrixHash> {
+        self.hash_config.map(|cfg| cfg.hash_for_input::<H>(input))
     }
 
     // -- Insertion -------------------------------------------------------------
@@ -385,7 +389,11 @@ where
         if index >= self.sketches.len() {
             return Err("index out of bounds");
         }
-        let hash = self.hash_input(val);
+        // Only matrix sketches answer a frequency query.
+        let hash = EnsembleHash {
+            matrix: self.matrix_hash(val),
+            canonical: None,
+        };
         crate::analytics::ops::add(1);
         self.sketches[index]
             .estimate_with_hash(&hash)
