@@ -32,7 +32,9 @@ impl Default for Kmv {
 }
 
 impl<H: SketchHasher> Kmv<H> {
+    /// Panics when `k < 2`: the estimate `(k - 1) / U(k)` needs `k >= 2`.
     pub fn new(k: usize) -> Self {
+        assert!(k >= 2, "KMV k must be at least 2, got {k}");
         Self {
             k,
             retained_hashes: CommonHeap::new_max(k),
@@ -119,6 +121,14 @@ impl Kmv {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn new_refuses_a_k_below_two() {
+        for k in [0, 1] {
+            assert!(std::panic::catch_unwind(|| Kmv::<crate::DefaultXxHasher>::new(k)).is_err());
+        }
+        let _ = Kmv::<crate::DefaultXxHasher>::new(2);
+    }
     use crate::DataInput;
 
     const ERROR_TOLERANCE: f64 = 0.02;

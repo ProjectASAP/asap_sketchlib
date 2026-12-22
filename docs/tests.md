@@ -849,6 +849,7 @@ Wire tests: [`src/sketches/kmv/wire.rs`](../src/sketches/kmv/wire.rs)
 
 | test_name | test_description | what_is_tested |
 | --- | --- | --- |
+| `new_refuses_a_k_below_two` | `Kmv::new` needs `k >= 2`. | Verifies `new(0)` and `new(1)` panic and `new(2)` builds. |
 | `estimate_and_merge_borrow_inputs_shared` | Estimating and merging need no mutable binding or copy. | Merges an immutable `k = 64` sketch over `400..1000` into a copy of one over `0..600`, verifies the merged estimate equals the build over `0..1000`, and that the left input's estimate is unchanged. |
 | `memory_bytes_covers_the_retained_hashes` | `memory_bytes` counts the allocated hash slots and does not move on a rejected update. | For `k = 3000`, verifies an empty sketch reports the struct plus 1,024 reserved slots, a sketch filled by 20,000 keys at least the struct plus `8` bytes per retained hash, and that a duplicate key and a hash of `u64::MAX` leave the report and the estimate unchanged. |
 | `assert_serialization_round_trip` | Assert serialization round trip. | Serialization/deserialization preserves component state and behavior after round trip. |
@@ -863,7 +864,7 @@ Wire tests: [`src/sketches/kmv/wire.rs`](../src/sketches/kmv/wire.rs)
 | `kmv_rejects_a_payload_declaring_more_hashes_than_it_carries` | An over-declared array header is refused on the read. | Verifies a payload whose `array32` header declares `2^30` elements while carrying two of them fails rather than being allocated. |
 | `kmv_does_not_allocate_a_declared_k` | A declared `k` is metadata, never an allocation size. | Verifies an envelope declaring `k` `u32::MAX` with two hashes decodes, reports that bound and an `estimate` of `2.0`, and that a further hash is appended rather than evicting one. |
 | `kmv_refuses_a_k_the_metadata_cannot_carry` | A `k` past the metadata's `u32` field fails the encode rather than truncating. | Verifies a sketch built at `k = 1 << 40` fails to serialize with a message naming the "exceeds the u32 metadata field" rule. |
-| `kmv_refuses_to_serialize_a_state_decode_would_reject` | The encode side refuses the states decode refuses. | Verifies a `k = 0` sketch fails to serialize, and that one retaining two hashes at `k = 1` fails with a "2 hashes over a k of 1" complaint. |
+| `kmv_refuses_to_serialize_a_state_decode_would_reject` | The encode side refuses the states decode refuses. | Verifies `k = 0` and `k = 1` sketches fail to serialize, and that one retaining three hashes at `k = 2` fails with a "3 hashes over a k of 2" complaint. |
 | `kmv_custom_hasher_profile_round_trips_and_is_self_describing` | The metadata describes the hasher that built the sketch rather than a hardcoded profile. | For a `k = 16` sketch over 500 keys through a hasher declaring its own `HashProfile`, verifies the retained hashes round-trip and re-serialize identically, that the two profiles retain the same hashes yet emit different bytes, and that a standard-profile decode rejects them. |
 
 ### UniformSampling
