@@ -2,8 +2,8 @@
 
 One `proptest` law per line. Each compares the sketch against an answer
 computed without it; what that answer is comes first in every section. One
-file per sketch under `tests/pbt/`. `cargo test --test pbt` runs 361 laws;
-with `--all-features`, 412, adding the three **experimental** modules. Every
+file per sketch under `tests/pbt/`. `cargo test --test pbt` runs 362 laws;
+with `--all-features`, 413, adding the three **experimental** modules. Every
 law was mutation-checked: break the implementation, the law goes red. Shared
 generators, `grid` and `round_trip!` live in `support.rs`.
 
@@ -287,7 +287,7 @@ Compaction lemmas, checked on every update and every merge through `level_bounds
 - rank error of every stream value, and `|count() - n|`, within the sum of `2^h` over the compactions so far
 - every compaction moves an even number of items; `count() == n`
 
-## kll_dynamic.rs — 14
+## kll_dynamic.rs — 15
 
 The dynamic item path. Compared against: the sorted stream. Streams `>= 30 k`, so level 0 spills about `n/k` times; a narrow and a wide domain mixed. Rank band `8 * n / k`.
 
@@ -295,6 +295,8 @@ The dynamic item path. Compared against: the sorted stream. Streams `>= 30 k`, s
   - `quantile(q)` non-decreasing in `total_cmp` order, so NaN and ±0 are ordered too
   - every `quantile(q)` is a stream value, bit for bit
   - before compaction: count, both ends, and every `quantile(q)` == the exact rank-`q` value; `n == k` drawn explicitly
+- weight
+  - `count() == n` after any compacting stream, and `count() == n_a + n_b` after merging two compacted sketches
 - rank and CDF
   - `rank(quantile(q)) >= q*n`; `rank(stream predecessor of quantile(q)) <= q*n`; exact under ties
   - `rank`: 0 below the stream, `count()` at `quantile(1.0)`, `>= 1` at `quantile(0.0)`, non-decreasing

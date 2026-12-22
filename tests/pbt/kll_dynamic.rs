@@ -471,6 +471,27 @@ proptest! {
         }
     }
 
+    // ===== Weight =====
+
+    // Every compaction moves an even number of items up one level at double
+    // weight, so the total weight is the number of arrivals: after any stream,
+    // and after merging two compacted sketches, `count()` is exact.
+    #[test]
+    fn compaction_and_merge_conserve_the_count(
+        (k, values) in compacting(),
+        split in any::<prop::sample::Index>(),
+        seeds in any::<(u64, u64)>(),
+    ) {
+        let cut = split.index(values.len() + 1);
+        let (left, right) = values.split_at(cut);
+        let mut a = sketch_of(k, seeds.0, left);
+        let b = sketch_of(k, seeds.1, right);
+        prop_assert_eq!(a.count(), left.len(), "k={}: count after {} updates", k, left.len());
+        prop_assert_eq!(b.count(), right.len(), "k={}: count after {} updates", k, right.len());
+        a.merge(&b);
+        prop_assert_eq!(a.count(), values.len(), "k={}: count after the merge", k);
+    }
+
     // ===== Exactness =====
 
     // Level 0 holds the whole stream until it first spills, so up to `n == k`
