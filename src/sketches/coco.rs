@@ -49,6 +49,11 @@ impl CocoRng {
         Self(Some(SmallRng::seed_from_u64(seed)))
     }
 
+    /// A seed for another generator drawn from this one; `None` when unseeded.
+    pub(crate) fn split(&mut self) -> Option<u64> {
+        self.0.as_mut().map(|rng| rng.random::<u64>())
+    }
+
     /// Uniform in `0..n`.
     pub(crate) fn below(&mut self, n: u32) -> u32 {
         match &mut self.0 {
@@ -305,6 +310,17 @@ impl<H: SketchHasher> CocoSketch<H> {
             .filter(|&(full, _)| full.contains(partial_key))
             .map(|(_, val)| val)
             .sum()
+    }
+
+    /// A seed for another sketch drawn from this one's generator; `None` when
+    /// unseeded, whose draws already come from the thread generator.
+    pub(crate) fn split_seed(&mut self) -> Option<u64> {
+        self.rng.split()
+    }
+
+    /// Restarts the generator at `seed`.
+    pub(crate) fn reseed(&mut self, seed: u64) {
+        self.rng = CocoRng::seeded(seed);
     }
 
     pub fn merge(&mut self, other: &CocoSketch<H>) {

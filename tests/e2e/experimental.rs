@@ -9,7 +9,7 @@
 
 use crate::common;
 
-use common::specs::{CardinalityConfidenceSpec, PrioritySampleSpec, Tally};
+use common::specs::{BernoulliSampleSpec, CardinalityConfidenceSpec, Tally};
 use common::{FreqTruth, assert_between, uniform_u64, zipf_u64};
 
 use asap_sketchlib::{
@@ -20,27 +20,23 @@ use std::collections::{HashMap, HashSet};
 
 // ------------------------------------------------------------ UniformSampling
 
-/// `UniformSampling` is **priority (bottom-k) sampling**, and that determines
-/// which of its properties are exact and which are statistical.
+/// `UniformSampling` keeps each update independently with probability
+/// `rate`, and that determines which of its properties are exact and which
+/// are statistical:
 ///
-/// Each update draws an independent uniform 64-bit priority, the entry is
-/// inserted into a priority-ordered list, and the list is truncated to
-/// `ceil(total_seen * rate)`. So:
-///
-/// - the retained size is `ceil(n * rate)` **exactly** — it is computed, never
-///   sampled, so there is no slack for a band to assert around;
-/// - because the priorities are i.i.d. and independent of the values, the
-///   retained set is a uniform sample **without replacement** of that size from
-///   the `n` values seen. That is where the statistics live.
-///
-/// This covers the exact half. The distributional half is the next test.
+/// - the retained size is `Binomial(n, rate)`, so it is held to a `z = 4`
+///   band around `n * rate`, scored one trial per sampler; at `rate = 1` it is
+///   `n` exactly;
+/// - given its size, the retained set is a uniform sample **without
+///   replacement** from the `n` values seen. That is the next test.
 #[test]
-fn uniform_sampling_retention_is_exact_at_every_rate_and_stream_size() {
+fn uniform_sampling_keeps_a_binomial_count_at_every_rate_and_stream_size() {
     const RATES: [f64; 5] = [1.0, 0.5, 0.25, 0.1, 0.01];
     const SIZES: [usize; 6] = [0, 1, 7, 1_000, 10_000, 50_000];
 
+    let mut size_tally = Tally::default();
     for &rate in &RATES {
-        let spec = PrioritySampleSpec::new(rate, 4.0);
+        let spec = BernoulliSampleSpec::new(rate, 4.0);
         for (i, &n) in SIZES.iter().enumerate() {
             let seed = 0x5A91_0100 + i as u64;
             let mut us = UniformSampling::with_seed(rate, seed);
@@ -57,12 +53,13 @@ fn uniform_sampling_retention_is_exact_at_every_rate_and_stream_size() {
                 n as u64,
                 "rate={rate} n={n}: total_seen counts every input"
             );
-            assert_eq!(
-                us.len(),
-                spec.retained(n as u64),
-                "rate={rate} n={n}: the retained size is ceil(n*rate) exactly, \
-                 not a band (seed={seed:#x})"
-            );
+            size_tally.record(spec.size_within_band(us.len(), n as u64), || {
+                format!(
+                    "rate={rate} n={n} seed={seed:#x}: retained {} against an expected {}",
+                    us.len(),
+                    spec.expected(n as u64)
+                )
+            });
             assert!(
                 us.len() <= n,
                 "rate={rate} n={n}: cannot retain more than was seen"
@@ -97,6 +94,11 @@ fn uniform_sampling_retention_is_exact_at_every_rate_and_stream_size() {
             }
         }
     }
+    size_tally.assert_independent_binomial(
+        "UniformSampling / retained size",
+        BernoulliSampleSpec::new(0.5, 4.0).per_check_failure(),
+        "one trial = one sampler, one seed per (rate, n)",
+    );
 }
 
 /// The distributional half: the retained set really is a uniform sample without
@@ -135,9 +137,7 @@ fn uniform_sampling_is_a_uniform_sample_without_replacement() {
         stream.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / population as f64;
 
     for &rate in &RATES {
-        let spec = PrioritySampleSpec::new(rate, Z);
-        let m = spec.retained(population as u64);
-        let sigma = spec.mean_sigma(population, m, variance);
+        let spec = BernoulliSampleSpec::new(rate, Z);
         let mut tally = Tally::default();
         for t in 0..TRIALS {
             let seed = 0x5A91_0200 + t as u64;
@@ -146,11 +146,8 @@ fn uniform_sampling_is_a_uniform_sample_without_replacement() {
                 us.update(*v);
             }
             let samples = us.samples();
-            assert_eq!(
-                samples.len(),
-                m,
-                "rate={rate} seed={seed:#x}: retained size"
-            );
+            let m = samples.len();
+            let sigma = spec.mean_sigma(population, m, variance);
             let sample_mean: f64 = samples.iter().sum::<f64>() / m as f64;
             let deviation = (sample_mean - mean).abs();
             tally.record(deviation <= Z * sigma, || {
@@ -167,25 +164,20 @@ fn uniform_sampling_is_a_uniform_sample_without_replacement() {
             spec.per_check_failure(),
             &format!(
                 "one trial = one seed; population N={population} (values i^1.7, so value \
-                 and arrival order are correlated), sample m={m}, sigma_N^2={variance:.4e}, \
-                 sigma(mean)={sigma:.4}, seeds 0x5A910200..",
+                 and arrival order are correlated), sigma_N^2={variance:.4e}, sigma(mean) \
+                 from each sample's own size m, seeds 0x5A910200..",
             ),
         );
     }
 }
 
-/// Merging two samplers keeps the combined budget and the union of the two
-/// sample pools, truncated by priority.
-///
-/// Every part of this is exact: the merged size is `ceil((n1 + n2) * rate)`
-/// capped by how many entries the two pools actually hold, the totals add, and
-/// every survivor came from one of the two inputs. Rate mismatch is rejected.
+/// Merging two samplers sums the totals and keeps the union of the two
+/// samples, every entry of both; a rate mismatch is rejected.
 #[test]
-fn uniform_sampling_merge_keeps_the_combined_budget_exactly() {
+fn uniform_sampling_merge_keeps_both_samples_exactly() {
     const RATES: [f64; 4] = [1.0, 0.5, 0.1, 0.01];
 
     for &rate in &RATES {
-        let spec = PrioritySampleSpec::new(rate, 4.0);
         let mut left = UniformSampling::with_seed(rate, 42);
         let mut right = UniformSampling::with_seed(rate, 43);
 
@@ -204,7 +196,13 @@ fn uniform_sampling_merge_keeps_the_combined_budget_exactly() {
             right.update(*v);
         }
 
-        let pooled = left.len() + right.len();
+        let mut pooled: Vec<u64> = left
+            .samples()
+            .iter()
+            .chain(right.samples().iter())
+            .map(|v| v.to_bits())
+            .collect();
+        pooled.sort_unstable();
         left.merge(&right).expect("same-rate merge");
 
         assert_eq!(
@@ -212,11 +210,11 @@ fn uniform_sampling_merge_keeps_the_combined_budget_exactly() {
             15_000,
             "rate={rate}: merge must sum the totals"
         );
+        let mut merged: Vec<u64> = left.samples().iter().map(|v| v.to_bits()).collect();
+        merged.sort_unstable();
         assert_eq!(
-            left.len(),
-            spec.retained(15_000).min(pooled),
-            "rate={rate}: the merged sample is the combined budget ceil(n*rate), capped \
-             by the {pooled} entries the two pools actually held"
+            merged, pooled,
+            "rate={rate}: the merged sample is the union of both samples"
         );
 
         let allowed: std::collections::HashSet<u64> = left_stream
@@ -647,16 +645,13 @@ fn exponential_histogram_univmon_exact_tier_matches_exact_per_key_counts_on_a_sk
 /// rate 0.1.
 mod documented_matrix {
     use super::common::inputs::key_input;
-    use super::common::specs::PrioritySampleSpec;
     use super::*;
 
     /// UniformSampling at the documented rate over one documented input.
     ///
-    /// The retained size is asserted twice: against the document's 15% band
-    /// around `n * rate`, and against `ceil(n * rate)` exactly, because this
-    /// implementation is a priority sample with a deterministic budget rather
-    /// than an independent Bernoulli filter. Only the second would notice a
-    /// sampler that started retaining one entry too few.
+    /// The retained size is held to the document's 15% band around
+    /// `n * rate` and to the `z = 4` binomial band, and a merge keeps both
+    /// halves' samples whole.
     fn uniform_sampling_documented_input(id: u8) {
         const RATE: f64 = 0.1;
 
@@ -677,11 +672,10 @@ mod documented_matrix {
             "retained {retained} samples against an expected {expected}, past the documented \
              15%. {context}"
         );
-        let spec = PrioritySampleSpec::new(RATE, 4.0);
-        assert_eq!(
-            us.len(),
-            spec.retained(n as u64),
-            "the retained size is the deterministic budget ceil(n*rate). {context}"
+        let spec = BernoulliSampleSpec::new(RATE, 4.0);
+        assert!(
+            spec.size_within_band(us.len(), n as u64),
+            "retained {retained} samples, outside the binomial band around {expected}. {context}"
         );
         assert_eq!(
             us.total_seen(),
@@ -718,9 +712,8 @@ mod documented_matrix {
         );
         assert_eq!(
             left.len(),
-            spec.retained(n as u64).min(pooled),
-            "a merge keeps the combined budget, capped by the {pooled} entries the two \
-             pools held. {context}"
+            pooled,
+            "a merge keeps all {pooled} entries the two samples held. {context}"
         );
         for sample in left.samples() {
             assert!(

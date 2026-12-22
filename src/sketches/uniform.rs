@@ -3,7 +3,6 @@ use crate::DataInput;
 mod wire;
 
 const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
-const DEFAULT_SEED: u64 = GOLDEN_GAMMA;
 const MIX_MULTIPLIER_1: u64 = 0xBF58_476D_1CE4_E5B9;
 const MIX_MULTIPLIER_2: u64 = 0x94D0_49BB_1331_11EB;
 
@@ -31,8 +30,9 @@ pub struct UniformSampling {
 }
 
 impl UniformSampling {
+    /// A sampler whose priorities are seeded from the OS.
     pub fn new(sample_rate: f64) -> Self {
-        Self::with_seed(sample_rate, DEFAULT_SEED)
+        Self::with_seed(sample_rate, rand::random::<u64>())
     }
 
     pub fn with_seed(sample_rate: f64, seed: u64) -> Self {
@@ -109,15 +109,20 @@ impl UniformSampling {
         }
     }
 
+    /// Keeps `value` exactly when its priority falls below `rate · 2^64`, so
+    /// each update is kept independently with probability `rate`.
     pub fn update(&mut self, value: f64) {
         self.total_seen = self.total_seen.saturating_add(1);
         crate::analytics::ops::add(1);
-        let target_size = Self::target_size(self.total_seen, self.sample_rate);
         let priority = self.next_random();
-        self.insert_entry(SampleEntry::new(priority, value));
-        self.truncate_to(target_size);
+        if Self::admits(priority, self.sample_rate) {
+            self.insert_entry(SampleEntry::new(priority, value));
+        }
     }
 
+    /// Unions the two samples. Each side keeps every update with probability
+    /// `rate`, so the union does the same for the combined stream, provided
+    /// the two sides drew their priorities from different seeds.
     pub fn merge(&mut self, other: &UniformSampling) -> Result<(), &'static str> {
         if (self.sample_rate - other.sample_rate).abs() > f64::EPSILON {
             return Err("Cannot merge uniform samplers with different sampling rates");
@@ -131,20 +136,25 @@ impl UniformSampling {
         merged.extend(self.entries.iter().cloned());
         merged.extend(other.entries.iter().cloned());
         merged.sort_by_key(|a| a.priority);
-        let target_size = Self::target_size(combined_seen, self.sample_rate);
-        merged.truncate(target_size);
         self.entries = merged;
         self.total_seen = combined_seen;
         self.mix_state(other.rng_state);
         Ok(())
     }
 
-    fn target_size(total_seen: u64, rate: f64) -> usize {
-        if total_seen == 0 {
-            0
-        } else {
-            ((total_seen as f64) * rate).ceil() as usize
-        }
+    /// Whether a draw of `priority` is kept at `rate`: below `rate · 2^64`.
+    fn admits(priority: u64, rate: f64) -> bool {
+        rate >= 1.0 || priority < (rate * 18_446_744_073_709_551_616.0) as u64
+    }
+
+    /// A seed for another sampler, drawn from this one's stream.
+    pub(crate) fn split_seed(&mut self) -> u64 {
+        self.next_random()
+    }
+
+    /// Restarts the priority stream at `seed`.
+    pub(crate) fn reseed(&mut self, seed: u64) {
+        self.rng_state = if seed == 0 { GOLDEN_GAMMA } else { seed };
     }
 
     fn insert_entry(&mut self, entry: SampleEntry) {
@@ -157,12 +167,6 @@ impl UniformSampling {
         // Each later entry shifts one slot, and the new one is written.
         crate::analytics::ops::add(2 * (self.entries.len() - idx) + 1);
         self.entries.insert(idx, entry);
-    }
-
-    fn truncate_to(&mut self, target_size: usize) {
-        while self.entries.len() > target_size {
-            self.entries.pop();
-        }
     }
 
     fn next_random(&mut self) -> u64 {
@@ -183,22 +187,45 @@ impl UniformSampling {
 mod tests {
     use super::UniformSampling;
 
-    fn expected_size(rate: f64, total_seen: u64) -> usize {
-        if total_seen == 0 {
-            0
-        } else {
-            ((total_seen as f64) * rate).ceil() as usize
+    /// A full-rate twin keeps every update in draw order; a rate `r` sampler
+    /// from the same seed keeps exactly its leading draws.
+    #[test]
+    fn a_dropping_rate_keeps_a_prefix_of_the_full_rate_draws() {
+        let mut full = UniformSampling::with_seed(1.0, 0xABC1);
+        let mut part = UniformSampling::with_seed(0.4, 0xABC1);
+        for value in 0..200 {
+            full.update(value as f64);
+            part.update(value as f64);
         }
+        assert_eq!(full.len(), 200);
+        assert_eq!((part.total_seen(), full.total_seen()), (200, 200));
+        let kept = part.samples();
+        assert_eq!(kept[..], full.samples()[..kept.len()]);
     }
 
+    /// Every position of the stream is kept with probability `rate`, the
+    /// first arrival as often as the last.
     #[test]
-    fn sample_count_tracks_rate() {
-        let mut sampler = UniformSampling::with_seed(0.4, 0xABC1);
-        for (idx, value) in (0..10).enumerate() {
-            sampler.update(value as f64);
-            let seen = (idx + 1) as u64;
-            assert_eq!(sampler.total_seen(), seen);
-            assert_eq!(sampler.len(), expected_size(0.4, seen));
+    fn every_position_is_kept_at_the_rate() {
+        const TRIALS: u64 = 4_000;
+        const N: usize = 10;
+        let mut hits = [0u64; N];
+        for trial in 0..TRIALS {
+            let mut sampler = UniformSampling::with_seed(0.5, trial * 7_919 + 1);
+            for value in 0..N {
+                sampler.update(value as f64);
+            }
+            for value in sampler.samples() {
+                hits[value as usize] += 1;
+            }
+        }
+        let band = 4.0 * (0.25 / TRIALS as f64).sqrt();
+        for (position, &hit) in hits.iter().enumerate() {
+            let rate = hit as f64 / TRIALS as f64;
+            assert!(
+                (rate - 0.5).abs() <= band,
+                "position {position} kept at {rate}"
+            );
         }
     }
 
@@ -209,15 +236,15 @@ mod tests {
             sampler.update(value as f64);
         }
         assert_eq!(sampler.total_seen(), 128);
-        assert_eq!(sampler.len(), expected_size(0.25, sampler.total_seen()));
         for value in sampler.samples() {
             assert!(value.floor() == value);
             assert!((0.0..128.0).contains(&value));
         }
     }
 
+    /// A merge holds both sides' samples and adds their stream lengths.
     #[test]
-    fn merge_combines_samples_using_rate_based_target() {
+    fn merge_is_the_union_of_both_samples() {
         let mut left = UniformSampling::with_seed(0.2, 0xDEAD);
         for value in 0..64 {
             left.update(value as f64);
@@ -232,13 +259,24 @@ mod tests {
             combined.total_seen(),
             left.total_seen() + right.total_seen()
         );
-        assert_eq!(combined.len(), expected_size(0.2, combined.total_seen()));
-        for value in combined.samples() {
-            assert!(
-                (0.0..64.0).contains(&value) || (100.0..200.0).contains(&value),
-                "unexpected sample {value}"
-            );
+        let mut want = left.samples();
+        want.extend(right.samples());
+        want.sort_by(f64::total_cmp);
+        let mut got = combined.samples();
+        got.sort_by(f64::total_cmp);
+        assert_eq!(got, want);
+    }
+
+    /// Two samplers built with `new` draw different priorities.
+    #[test]
+    fn new_samplers_draw_apart() {
+        let mut a = UniformSampling::new(0.5);
+        let mut b = UniformSampling::new(0.5);
+        for value in 0..64 {
+            a.update(value as f64);
+            b.update(value as f64);
         }
+        assert_ne!(a.samples(), b.samples());
     }
 
     #[test]

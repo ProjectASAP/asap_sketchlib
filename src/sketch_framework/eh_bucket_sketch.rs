@@ -44,7 +44,38 @@ pub enum EhBucketSketch {
     UnivMon(UnivMon),
 }
 
+/// The SplitMix64 finalizer of `x`.
+fn mix_seed(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 impl EhBucketSketch {
+    /// A clone of this sketch for a new bucket. A sketch that draws random
+    /// choices gets its own seed, drawn from this one's stream and mixed, so
+    /// no two buckets share a choice sequence.
+    pub(crate) fn spawn(&mut self) -> EhBucketSketch {
+        let mut child = self.clone();
+        match (self, &mut child) {
+            (EhBucketSketch::Kll(proto), EhBucketSketch::Kll(c)) => {
+                c.reseed(mix_seed(proto.split_seed()));
+            }
+            (EhBucketSketch::CocoSketch(proto), EhBucketSketch::CocoSketch(c)) => {
+                if let Some(seed) = proto.split_seed() {
+                    c.reseed(mix_seed(seed));
+                }
+            }
+            #[cfg(feature = "experimental")]
+            (EhBucketSketch::Uniform(proto), EhBucketSketch::Uniform(c)) => {
+                c.reseed(mix_seed(proto.split_seed()));
+            }
+            _ => {}
+        }
+        child
+    }
+
     /// Returns whether this sketch supports the requested merge norm.
     pub fn supports_norm(&self, norm: SketchNorm) -> bool {
         match self {
@@ -364,6 +395,40 @@ impl EhBucketSketch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Buckets spawned from one KLL prototype toss independent coins, and the
+    /// prototype's own stream moves on with each spawn.
+    #[test]
+    fn spawned_kll_buckets_draw_their_own_coins() {
+        let mut proto = EhBucketSketch::Kll(Kll::with_seed(200, 8, 7));
+        let coin = |s: &EhBucketSketch| match s {
+            EhBucketSketch::Kll(k) => k.coin_state(),
+            _ => unreachable!(),
+        };
+        let first = proto.spawn();
+        let second = proto.spawn();
+        assert_ne!(coin(&first), coin(&second));
+        assert_ne!(coin(&first), coin(&proto));
+    }
+
+    /// Buckets spawned from one sampler prototype draw different priorities,
+    /// so each keeps its own subset of the same stream.
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn spawned_uniform_buckets_draw_apart() {
+        let mut proto = EhBucketSketch::Uniform(UniformSampling::with_seed(0.5, 7));
+        let mut kept = Vec::new();
+        for _ in 0..2 {
+            let EhBucketSketch::Uniform(mut child) = proto.spawn() else {
+                unreachable!()
+            };
+            for value in 0..64 {
+                child.update(value as f64);
+            }
+            kept.push(child.samples());
+        }
+        assert_ne!(kept[0], kept[1]);
+    }
 
     #[test]
     fn merge_refuses_kll_buckets_of_a_different_k() {

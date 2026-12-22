@@ -190,6 +190,18 @@ signals a backwards-compatible change.
 
 ### Fixed
 
+- **Breaking: `UniformSampling` is a Bernoulli sampler.** Each update is
+  kept independently with probability `rate` (priority below `rate · 2^64`),
+  `merge` unions the two samples, and `new` seeds from the OS. The sample size
+  is `Binomial(n, rate)` rather than `ceil(n · rate)`. Inserting and then
+  truncating to `ceil(n · rate)` always kept an arrival that grew the target,
+  so at rate 0.5 over 10 values the first position was kept 35% of the time
+  and the last 65%; `merge` kept each side's head, so a 1-item side's item
+  survived every merge with a 1000-item side at rate 0.01; and `new` used one
+  fixed seed. `ExponentialHistogram` gives each bucket it opens its own seed,
+  drawn from the prototype, for `UniformSampling`, `Kll` and seeded
+  `CocoSketch` buckets, which all shared the prototype's draws. ASAPv1 bytes
+  keep their layout; decode bounds the sample by `total_seen`.
 - **KLL and KllDynamic compaction conserves weight**: compacting an
   odd-sized level keeps its smallest item at that level and halves the rest,
   so `count()` equals the number of inserts, before and after `merge`. An

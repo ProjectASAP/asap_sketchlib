@@ -212,7 +212,7 @@ This registry is the master list of algorithms still to design payloads for, and
 | `0x0a 0x80` | Count-Sketch-with-heap (CountSketchWithHeap) | CountSketchWithHeap delta | Section 3.23 | implemented |
 | `0x0b 0x00` | Elastic | Heavy/light | Section 3.11 | implemented |
 | `0x0c 0x00` | Coco | CocoSketch | Section 3.12 | implemented |
-| `0x0d 0x00` | UniformSampling (`Unstable`) | Priority sampling | Section 3.13 | implemented |
+| `0x0d 0x00` | UniformSampling (`Unstable`) | Bernoulli sampling | Section 3.13 | implemented |
 | `0x0e 0x00` | KMV (`Unstable`) | k-minimum-values | Section 3.14 | implemented |
 | `0x0f 0x00` | HashSketchEnsemble | - | TBD | reserved / not designed |
 | `0x10 0x00` | UnivMon | Pyramid carrying `l2` | Section 3.15 | retired: decoded, `l2` dropped; never encoded |
@@ -954,7 +954,7 @@ Rules 3, 4, 6 and 7 are enforced on the **encode** side too: a zero dimension, a
 
 ### 3.13: UniformSampling payload (`0x0d 0x00`)
 
-`UniformSampling` is a priority-sampling reservoir: each update draws a 64-bit priority, the entry is inserted into a priority-ordered list, and the list is truncated to `ceil(total_seen * sample_rate)`. The retained state is the `(priority, value)` pairs plus the two running scalars nothing else determines:
+`UniformSampling` is a Bernoulli sampler: each update draws a 64-bit priority and is kept, in a priority-ordered list, exactly when the priority is below `floor(sample_rate * 2^64)` (every update at `sample_rate = 1`). `merge` unions the two lists. The retained state is the `(priority, value)` pairs plus the two running scalars nothing else determines:
 
 | Pos | Field | Type | Notes |
 | ----- | ------- | ------ | ------- |
@@ -963,16 +963,16 @@ Rules 3, 4, 6 and 7 are enforced on the **encode** side too: a zero dimension, a
 | 2 | `total_seen` | u64 | stream elements offered to the sampler, saturating at `u64::MAX` |
 | 3 | `rng_state` | u64 | the SplitMix64 word the next priority is drawn from |
 
-The two arrays are parallel and equal-length; the number of retained samples is `len(values)` (derived, so not stored), and the target size `ceil(total_seen * sample_rate)` is derived from the metadata and position 2.
+The two arrays are parallel and equal-length; the number of retained samples is `len(values)` (derived, so not stored).
 
-`priorities` is **not** derivable from `values` and is carried: `merge` re-sorts both sides by priority and truncates, and `update` binary-searches the list on that key, so a payload carrying only the values would decode into a sampler that made different retention decisions from the one that was encoded. `total_seen` is likewise not derivable — two samplers holding the same 100 samples at rate `0.1` differ in their next update's target size if they have seen different stream lengths.
+`priorities` is **not** derivable from `values` and is carried: `merge` re-sorts both sides by priority and `update` binary-searches the list on that key, so the encoded order is the order a decoded sampler keeps. `total_seen` is likewise not derivable: it is the stream length the sample stands for.
 
 **Metadata vs payload.** The metadata is structural params only, in the order `metadata_version`, `sample_rate`, `item_type`:
 
 | Key | Type | Meaning |
 | ------- | ------ | --------- |
 | `metadata_version` | u8 | `1` |
-| `sample_rate` | f64 | the construction rate, in `(0, 1]`; with `total_seen` it fixes the retained-sample bound |
+| `sample_rate` | f64 | the construction rate, in `(0, 1]`; the admission threshold is `floor(sample_rate * 2^64)` |
 | `item_type` | string | `"f64"`; the element type of `values` |
 
 `sample_rate` is the sampler's one sizing parameter, chosen at construction, so per the config-to-metadata rule it belongs in the descriptor. It is a property of the *stored* sampler rather than of the target type, so decode echoes it back rather than pinning it — the same treatment Count Sketch gives `rows` / `cols`. `metadata_version` and `item_type` are pinned by that comparison.
@@ -981,17 +981,17 @@ The two arrays are parallel and equal-length; the number of retained samples is 
 
 **`item_type` is `"f64"`, exact and never widened.** The sampler stores every retained sample as `f64`; `update` takes an `f64` and `update_input` widens one to it from exactly six `DataInput` variants — `I32`, `I64`, `U32`, `U64`, `F32`, `F64` — and rejects every other, the narrow and 128-bit numeric variants (`I8`, `I16`, `I128`, `ISIZE`, `U8`, `U16`, `U128`, `USIZE`) included. The accepted set is a list, not the numeric family: a `u8` is as numeric as a `u32` and is refused all the same. The key is carried and pinned: decode rejects any other name, so `values` is read as float64 (`0xcb`) per Section 4 without a Go decoder needing the registry's element-type detail out of band.
 
-**`rng_state` is resumable, not opaque.** It is the SplitMix64 **pre-increment** state — the word the next draw adds the golden gamma `0x9E3779B97F4A7C15` to — with the reference constants `0xBF58476D1CE4E5B9` and `0x94D049BB133111EB` and the shifts 30 / 27 / 31, all wrapping. A decoded sampler continues the same draw sequence rather than reseeding, so it retains the same samples the original would have. `merge` mixes the two states as `state ^ rotate_left(other, 19)`, falling back to the golden gamma when the result is `0`; Go must mirror both. There is no metadata `seed` key: `with_seed` writes its argument into `rng_state` with one substitution — a `seed` of `0` is stored as the golden gamma `0x9E3779B97F4A7C15`, so `with_seed(rate, 0)` and `new(rate)` open the same draw sequence — and the state evolves from there, with no `clear()` to re-seed from. That substitution is on the constructor's argument, not on the wire: `rng_state == 0` is a legal payload value, since `next_random`'s wrapping add can land on it mid-stream and SplitMix64 has no bad state, and a decoder must carry a zero through rather than repeat the constructor's substitution.
+**`rng_state` is resumable, not opaque.** It is the SplitMix64 **pre-increment** state — the word the next draw adds the golden gamma `0x9E3779B97F4A7C15` to — with the reference constants `0xBF58476D1CE4E5B9` and `0x94D049BB133111EB` and the shifts 30 / 27 / 31, all wrapping. A decoded sampler continues the same draw sequence rather than reseeding, so it retains the same samples the original would have. `merge` mixes the two states as `state ^ rotate_left(other, 19)`, falling back to the golden gamma when the result is `0`; Go must mirror both. There is no metadata `seed` key: `with_seed` writes its argument into `rng_state` with one substitution — a `seed` of `0` is stored as the golden gamma `0x9E3779B97F4A7C15` — and the state evolves from there, with no `clear()` to re-seed from. `new` seeds from the OS. That substitution is on the constructor's argument, not on the wire: `rng_state == 0` is a legal payload value, since `next_random`'s wrapping add can land on it mid-stream and SplitMix64 has no bad state, and a decoder must carry a zero through rather than repeat the constructor's substitution.
 
 **Emitted order (cross-language contract).** Entries are written in **ascending `priority`**, ties broken by `f64::total_cmp` on the parallel value. This is required, not cosmetic: the in-memory list is priority-ordered, but the position of two entries drawing the *same* priority depends on insertion history, so an unpinned order would let a decoded sampler re-serialize to different bytes than it decoded from. Decode requires the order, which also keeps `insert_entry`'s binary search intact on the next update. An empty sampler has exactly one encoding for a given rate and RNG position.
 
 **Decode rules.** Fail **closed** on each, with an error and never a panic:
 
 1. `kind_id` is `0x0d 0x00`; any other id is rejected.
-2. `sample_rate` is finite and in `(0, 1]`. Checked **before** anything is derived from it: `0.0`, a negative, a value above `1`, `NaN` and the infinities are all rejected, matching the constructor's own assertion, so a crafted rate can never reach the target-size computation.
+2. `sample_rate` is finite and in `(0, 1]`. Checked **before** anything is derived from it: `0.0`, a negative, a value above `1`, `NaN` and the infinities are all rejected, matching the constructor's own assertion, so a crafted rate never reaches the sampler.
 3. `metadata_version == 1` and `item_type == "f64"`; `sample_rate` is echoed back rather than pinned.
 4. `priorities` and `values` have equal length.
-5. `len(values) <= ceil(total_seen * sample_rate)` — the retention bound the algorithm maintains after every `update` and `merge`. More retained samples than the declared stream length and rate allow is not a state the algorithm reaches.
+5. `len(values) <= total_seen`. A sampler never holds more samples than updates it has seen.
 6. The entries are in ascending `priority`, ties ordered by `total_cmp` of the parallel value. Anything else is rejected, which makes the decoded form canonical.
 7. `total_seen` and `sample_rate` **never size an allocation.** The entry vector is sized from `len(values)`, so a payload declaring `total_seen = u64::MAX` at rate `1.0` with two samples costs two samples (§3.5, rule 8).
 

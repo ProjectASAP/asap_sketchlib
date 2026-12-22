@@ -1,16 +1,15 @@
-//! Property tests for `UniformSampling`, the reservoir-style sampler.
+//! Property tests for `UniformSampling`, the Bernoulli sampler.
 //!
 //! The draw is the rng's business, so no law names a priority. What the sampler
 //! does promise is checked against a plain `Vec` of the stream: the arrival
-//! count is exact, every retained value is one that arrived, the retained count
-//! is `ceil(total_seen * rate)`, and a rate of 1 degenerates to keeping the
-//! stream whole.
+//! count is exact, every retained value is one that arrived, and a rate of 1
+//! degenerates to keeping the stream whole.
 //!
 //! Which draws survive is pinned one step further. A full-rate run over the same
 //! seed and stream keeps every arrival and lists it in draw order, so it reveals
-//! the ranking the sampler is working from; a dropping rate is then replayed
-//! against that ranking. The same ranking settles the merge: each side is kept
-//! head first, and which side the merge is called on does not move the cut.
+//! the ranking the sampler is working from; a dropping rate keeps a prefix of
+//! that ranking, since it keeps exactly the draws below its threshold. A merge
+//! keeps everything both sides held.
 //!
 //! Values are compared by `to_bits`, so `-0.0`, `0.0` and each NaN payload
 //! stay distinct members of the stream multiset.
@@ -101,15 +100,6 @@ fn contained(inner: &HashMap<u64, usize>, outer: &HashMap<u64, usize>) -> bool {
         .all(|(value, n)| outer.get(value).is_some_and(|m| m >= n))
 }
 
-/// The retention target read off the spec rather than off the sampler.
-fn target(total_seen: usize, rate: f64) -> usize {
-    if total_seen == 0 {
-        0
-    } else {
-        ((total_seen as f64) * rate).ceil() as usize
-    }
-}
-
 proptest! {
     // ===== The stream counter =====
 
@@ -176,23 +166,18 @@ proptest! {
         );
     }
 
+    /// A lower rate keeps a prefix of what a higher rate keeps from the same
+    /// seed and stream: both keep exactly the draws below their thresholds.
     #[test]
-    fn the_retained_count_is_the_ceiling_of_the_rate_times_the_stream(
-        rate in rate(),
+    fn a_lower_rate_keeps_a_prefix_of_a_higher_rate(
+        (low, high) in (dropping_rate(), rate()).prop_filter("low below high", |(l, h)| l <= h),
         seed in any::<u64>(),
         values in stream(200),
     ) {
-        let mut sampler = UniformSampling::with_seed(rate, seed);
-        prop_assert_eq!(sampler.len(), 0);
-
-        for (idx, value) in values.iter().enumerate() {
-            sampler.update(*value);
-            prop_assert_eq!(
-                sampler.len(),
-                target(idx + 1, rate),
-                "rate {}, arrival {}", rate, idx
-            );
-        }
+        let kept_low = bits(&fed(low, seed, &values).samples());
+        let kept_high = bits(&fed(high, seed, &values).samples());
+        prop_assert!(kept_low.len() <= kept_high.len());
+        prop_assert_eq!(&kept_low[..], &kept_high[..kept_low.len()], "rates {} and {}", low, high);
     }
 
     #[test]
@@ -246,42 +231,20 @@ proptest! {
         prop_assert_eq!(second.total_seen(), first.total_seen());
     }
 
-    /// Which draws survive, not just how many. A full-rate run over the same
-    /// seed and stream drops nothing and lists its entries in draw order, so it
-    /// reveals the rank of every arrival without naming a priority. Replaying
-    /// the stream against that ranking -- each arrival takes its rank's place,
-    /// and an overfull sampler gives up its worst-ranked entry -- reproduces
-    /// the dropping-rate run exactly, order included.
+    /// A full-rate run over the same seed and stream drops nothing and lists
+    /// its entries in draw order, so it reveals the rank of every arrival
+    /// without naming a priority. A dropping rate keeps a prefix of it.
     #[test]
-    fn the_retained_draws_follow_the_ranking_a_full_rate_run_reveals(
+    fn the_retained_draws_are_a_prefix_of_the_full_rate_ranking(
         rate in dropping_rate(),
         seed in any::<u64>(),
         len in 0..200usize,
     ) {
         let values: Vec<f64> = (0..len).map(|position| position as f64).collect();
-
-        let ranking = fed(1.0, seed, &values).samples();
+        let ranking = bits(&fed(1.0, seed, &values).samples());
         prop_assert_eq!(ranking.len(), len, "the full-rate run dropped a draw");
-        let mut rank_of = vec![0usize; len];
-        for (rank, value) in ranking.iter().enumerate() {
-            rank_of[*value as usize] = rank;
-        }
-
-        let mut held: Vec<usize> = Vec::new();
-        for position in 0..len {
-            let at = held.partition_point(|held| rank_of[*held] < rank_of[position]);
-            held.insert(at, position);
-            while held.len() > target(position + 1, rate) {
-                held.pop();
-            }
-        }
-
-        let expected: Vec<u64> = held.iter().map(|p| (*p as f64).to_bits()).collect();
-        prop_assert_eq!(
-            bits(&fed(rate, seed, &values).samples()),
-            expected,
-            "rate {}, seed {}", rate, seed
-        );
+        let kept = bits(&fed(rate, seed, &values).samples());
+        prop_assert_eq!(&kept[..], &ranking[..kept.len()], "rate {}, seed {}", rate, seed);
     }
 
     /// The seed has to reach the draw. Two samplers that differ only in their
@@ -321,7 +284,7 @@ proptest! {
     // ===== Merge =====
 
     #[test]
-    fn a_merge_adds_the_stream_lengths_and_keeps_only_what_the_sides_held(
+    fn a_merge_adds_the_stream_lengths_and_keeps_what_the_sides_held(
         rate in rate(),
         left_seed in any::<u64>(),
         right_seed in any::<u64>(),
@@ -342,27 +305,18 @@ proptest! {
 
         let mut union = a.samples();
         union.extend(b.samples());
-        prop_assert!(
-            contained(&bag(&merged.samples()), &bag(&union)),
-            "rate {}: merged {:?} holds what neither side held", rate, merged.samples()
-        );
         prop_assert_eq!(
-            merged.len(),
-            target(left.len() + right.len(), rate),
-            "rate {}", rate
+            bag(&merged.samples()),
+            bag(&union),
+            "rate {}: the merge is not the union of the sides", rate
         );
     }
 
-    /// A merge keeps the head of each side, in each side's own order: it ranks
-    /// the two sides against each other and drops from the far end, so what it
-    /// gives up is the tail of one side or the other. A side that never saw a
-    /// value is the identity, since the target for the combined stream is the
-    /// other side's own count.
-    ///
-    /// The two streams are told apart by sign, so each retained value names the
+    /// A merge keeps every sample of each side, in each side's own order. The
+    /// two streams are told apart by sign, so each retained value names the
     /// side and the position it came from.
     #[test]
-    fn a_merge_keeps_the_head_of_each_side_in_order(
+    fn a_merge_keeps_each_side_whole_and_in_order(
         rate in rate(),
         left_seed in any::<u64>(),
         right_seed in any::<u64>(),
@@ -380,22 +334,8 @@ proptest! {
         let kept = merged.samples();
         let from_left: Vec<u64> = bits(&kept.iter().copied().filter(|v| *v >= 0.0).collect::<Vec<_>>());
         let from_right: Vec<u64> = bits(&kept.iter().copied().filter(|v| *v < 0.0).collect::<Vec<_>>());
-        prop_assert_eq!(from_left.len() + from_right.len(), kept.len());
-        prop_assert!(
-            from_left.len() <= a.len() && from_right.len() <= b.len(),
-            "rate {}: the merge kept more of a side than the side held", rate
-        );
-
-        prop_assert_eq!(
-            &from_left[..],
-            &bits(&a.samples())[..from_left.len()],
-            "rate {}: the left side is not kept head first", rate
-        );
-        prop_assert_eq!(
-            &from_right[..],
-            &bits(&b.samples())[..from_right.len()],
-            "rate {}: the right side is not kept head first", rate
-        );
+        prop_assert_eq!(from_left, bits(&a.samples()), "rate {}: left side", rate);
+        prop_assert_eq!(from_right, bits(&b.samples()), "rate {}: right side", rate);
     }
 
     /// Ranking the two sides against each other is symmetric: which sampler the

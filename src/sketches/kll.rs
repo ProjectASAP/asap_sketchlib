@@ -81,6 +81,14 @@ impl Coin {
         self.remaining_bits = u64::BITS as u8;
     }
 
+    /// Advances the coin one word and returns that word, discarding any cached
+    /// bits.
+    pub(crate) fn split(&mut self) -> u64 {
+        self.refill();
+        self.remaining_bits = 0;
+        self.state
+    }
+
     pub fn toss(&mut self) -> bool {
         if self.remaining_bits == 0 {
             self.refill();
@@ -852,6 +860,20 @@ impl<T: NumericalValue> Kll<T> {
     /// Returns the estimated (weighted) rank of value `x`.
     pub fn rank(&self, x: f64) -> usize {
         rank_of_levels(self.num_levels, |h| self.level(h), x)
+    }
+
+    /// A seed for another sketch, drawn from this one's coin.
+    pub(crate) fn split_seed(&mut self) -> u64 {
+        self.coin.split()
+    }
+
+    /// Restarts the compaction coin at `seed`; a seeded sketch's `clear()`
+    /// re-seeds from it too.
+    pub(crate) fn reseed(&mut self, seed: u64) {
+        self.coin = Coin::from_seed(seed);
+        if self.seed.is_some() {
+            self.seed = Some(seed);
+        }
     }
 
     /// Returns the configured compactor capacity `k`.

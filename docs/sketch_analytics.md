@@ -614,7 +614,7 @@ Data inputs: `n`, the smallest nonzero magnitude, the largest magnitude `A`, and
 
 `src/sketches/uniform.rs`, experimental.
 Parameters: sample rate `ρ` in (0, 1] and a seed.
-Data inputs: `n`, and the sample holds `s = ⌈ρ·n⌉` items.
+Data inputs: `n`. The sample holds `Binomial(n, ρ)` items, at most `s = min(n, ⌈ρn + 4·√(ρ(1 − ρ)n)⌉)` except with probability about 3.2e-5.
 
 | Item | Big O | Formula |
 |---|---|---|
@@ -624,14 +624,12 @@ Data inputs: `n`, and the sample holds `s = ⌈ρ·n⌉` items.
 | Query Sample | `O(s)` | `2s` |
 | Merge | `O(s log s)` | `3 + 2(s_a + s_b) + (s_a + s_b)·lg(s_a + s_b)` |
 
-- The sample is not uniform.
-  When `⌈ρ·t⌉` grows at arrival `t`, that arrival is always kept, and an item dropped earlier never comes back.
-  At `n = 1000` and `ρ = 0.1`, an item's chance of being kept rises from 0.077 in the first tenth of the stream to 0.125 in the last.
+- Each update is kept independently with probability `ρ`, so given its size the sample is uniform without replacement, and a merge of samplers with different seeds is a sample of the combined stream at `ρ`.
 - Sample is its only readout, and `total_seen()` is a count kept beside the sample.
-- An update binary-searches the sorted sample, shifts later items to insert, and may drop the last one.
-- A query copies the sample out, and a merge copies both samples into one buffer, sorts it and truncates it, and `theoretical_merge_ops` takes two states of `n` updates each.
+- An update draws a priority, and a kept one binary-searches the sorted sample and shifts later items to insert.
+- A query copies the sample out, and a merge copies both samples into one buffer and sorts it, and `theoretical_merge_ops` takes two states of `n` updates each.
 - Merge requires `ρ` equal within `f64::EPSILON`.
-- `new()` uses a fixed seed, so two samplers built with `new()` make the same choices at the same positions, and their merge is correlated.
+- `new()` seeds from the OS, so two samplers built with `new()` draw independently.
 
 ## UnivMon family
 

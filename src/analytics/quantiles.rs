@@ -490,11 +490,16 @@ mod uniform {
         }
     }
 
-    /// `s = ⌈ρ·n⌉`, the sample size after `n` updates; infinite when `n` is
-    /// unknown.
+    /// `s = min(n, ⌈ρn + 4·√(ρ(1 − ρ)n)⌉)`, the size a `Binomial(n, ρ)` sample
+    /// stays at or below except with probability about 3.2e-5; infinite when
+    /// `n` is unknown.
     fn sample_size(params: &UniformParams, data: &StreamData) -> f64 {
-        data.n
-            .map_or(f64::INFINITY, |n| (params.sample_rate * n as f64).ceil())
+        data.n.map_or(f64::INFINITY, |n| {
+            let (n, rho) = (n as f64, params.sample_rate);
+            (rho * n + 4.0 * (rho * (1.0 - rho) * n).sqrt())
+                .ceil()
+                .min(n)
+        })
     }
 
     impl SketchAnalytics for UniformSampling {
