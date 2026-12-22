@@ -28,6 +28,7 @@ fn update_window(&mut self, window: u64)
 ## Query
 
 ```rust
+// None when no bucket overlaps [t1, t2]
 fn query_interval(&self, t1: u64, t2: u64) -> Option<EhBucketSketch>
 fn cover(&self, mint: u64, maxt: u64) -> bool
 fn min_time(&self) -> Option<u64>

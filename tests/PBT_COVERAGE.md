@@ -2,8 +2,8 @@
 
 One `proptest` law per line. Each compares the sketch against an answer
 computed without it; what that answer is comes first in every section. One
-file per sketch under `tests/pbt/`. `cargo test --test pbt` runs 360 laws;
-with `--all-features`, 411, adding the three **experimental** modules. Every
+file per sketch under `tests/pbt/`. `cargo test --test pbt` runs 361 laws;
+with `--all-features`, 412, adding the three **experimental** modules. Every
 law was mutation-checked: break the implementation, the law goes red. Shared
 generators, `grid` and `round_trip!` live in `support.rs`.
 
@@ -147,7 +147,7 @@ Compared against: a bare sketch of the member's type on the same stream. The lay
   - `sketch_type()` names the family; `estimate` succeeds exactly for frequency members, `cardinality` exactly for the rest; any accessor at `index >= len()` fails
   - a matrix member of another row count: refused by `Layer::new` and by `push`; a refused `push` changes no answer
 
-## exponential_histogram.rs — 16
+## exponential_histogram.rs — 17
 
 Compared against: the raw arrival stream, from which the window and each bucket's run are recomputed. A Count-Min row sums to its inserts, so a bucket's arrivals are readable without its `size` field.
 
@@ -158,6 +158,7 @@ Compared against: the raw arrival stream, from which the window and each bucket'
   - retained contains the window; `|retained| - |window| <= oldest bucket size`
   - buckets tile the retained suffix: arrivals per bucket `== size`; `(min_time, max_time)` == first and last of its run; runs abut; `merge(all buckets) == CountMinSketch(suffix)`
   - `query_interval` on bucket boundaries == exactly those buckets' arrivals, cell for cell; no two arrivals share a timestamp
+  - `query_interval` on any `[t1, t2]`, ties and gaps included, holds every arrival of the buckets wholly inside and none of a bucket wholly outside; `None` exactly when no bucket overlaps
 - tumbling windows, vs the retained set from stream, width and `max_windows`
   - `closed_count() == min(elapsed periods, max_windows)`, empty periods included
   - `TumblingWindow<CountMinSketchFold>`, `TumblingWindow<CountSketchFold>`: `merge(retained windows)` flat counters == one sketch on the retained arrivals

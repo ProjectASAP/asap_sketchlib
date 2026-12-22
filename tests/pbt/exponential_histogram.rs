@@ -295,6 +295,44 @@ proptest! {
             "buckets {}..={} of {} cover arrivals {}..{}", a, b, sizes.len(), from, to
         );
     }
+
+    // ===== Any interval merges between its inner and overlapping buckets =====
+    //
+    // For any `[t1, t2]`, ties and gaps between buckets included, the answer
+    // holds every arrival of the buckets lying wholly inside the interval and
+    // none of a bucket lying wholly outside it; `None` exactly when none overlaps.
+
+    #[test]
+    fn exponential_histogram_interval_holds_its_inner_buckets_and_no_outer_one(
+        k in 1usize..9,
+        window in 8u64..48,
+        stream in stream(300),
+        t1 in 0u64..1300,
+        len in 0u64..80,
+    ) {
+        let mut eh = ExponentialHistogram::new(k, window, proto());
+        feed(&mut eh, &stream);
+        let t2 = t1 + len;
+        let inside: usize = eh
+            .payload
+            .iter()
+            .filter(|b| t1 <= b.min_time && b.max_time <= t2)
+            .map(|b| b.size)
+            .sum();
+        let overlapping: usize = eh
+            .payload
+            .iter()
+            .filter(|b| b.max_time >= t1 && b.min_time <= t2)
+            .map(|b| b.size)
+            .sum();
+        let answer = eh.query_interval(t1, t2);
+        prop_assert_eq!(answer.is_some(), overlapping > 0, "[{}, {}]", t1, t2);
+        let held = answer.map_or(0, |a| arrivals_in(&a) as usize);
+        prop_assert!(
+            inside <= held && held <= overlapping,
+            "[{}, {}] holds {} arrivals, outside [{}, {}]", t1, t2, held, inside, overlapping
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
