@@ -10,6 +10,20 @@ signals a backwards-compatible change.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+Breaking release. DDSketch, Bloom, Space-Saving, `CountSketchWithL2Norm`,
+UnivMon and HLL HIP drop the side fields a sketch's answers do not need or the
+decoder can recompute; each encodes under a new ASAPv1 kind, and the retired
+kinds still decode. Adds sketch analytics, the family-capability table,
+zero-copy views, `shrink_to_fit` for KLL and DDSketch, and memory accounting
+across sketches. Fixes KLL compaction weight, uniform sampling,
+`query_interval` endpoints, HyperLogLogs in a `HashSketchEnsemble`,
+`CountMinHll` estimates, Elastic under round-robin routing, and random draws
+shared between sketches that are merged. KLL merges now require equal `k` and
+`m`, and KMV requires `k >= 2`. See **Changed** and **Fixed** below for the
+other breaks.
+
 ### Added
 
 - **Zero-copy sketch views** (`views` module): `DdSketch`, `Kll<f64>` and
@@ -102,6 +116,16 @@ signals a backwards-compatible change.
   counters summed in `f64`, exact below 2^53.
 - **`ElasticSketch::top_k(k)`**: the `k` heavy-part flows with the largest
   estimates, by estimate descending, ties by flow id.
+- **Checked f64 updates and heap rescoring for the Count-Min and Count Sketch
+  heap sketches.** Over `Vector2D<f64>` counters, `check_weight` and
+  `try_update_weighted` on `CountMinSketch` and `CountSketch` reject a
+  non-finite weight (and a negative one for Count-Min) and a counter
+  overflow, leaving the sketch unchanged; `CountMinSketchWithHeap` and
+  `CountSketchWithHeap` gain the same `try_update_weighted`, which then
+  updates the heap. `rescore_heap` on both heap sketches re-reads every
+  resident's count from the counters, since an update rescores only the key
+  it touches.
+
 ### Changed
 
 - **Breaking: `CountMinFastOps` and `CountSketchFastOps` require
@@ -294,18 +318,6 @@ signals a backwards-compatible change.
   errors coherently: merging 4 to 16 of them raised the RMS rank error at the
   median 1.31x over independent coins. The same seed and stream still give the
   same bytes.
-
-### Added
-
-- **Checked f64 updates and heap rescoring for the Count-Min and Count Sketch
-  heap sketches.** Over `Vector2D<f64>` counters, `check_weight` and
-  `try_update_weighted` on `CountMinSketch` and `CountSketch` reject a
-  non-finite weight (and a negative one for Count-Min) and a counter
-  overflow, leaving the sketch unchanged; `CountMinSketchWithHeap` and
-  `CountSketchWithHeap` gain the same `try_update_weighted`, which then
-  updates the heap. `rescore_heap` on both heap sketches re-reads every
-  resident's count from the counters, since an update rescores only the key
-  it touches.
 
 ## [0.4.0] - 2026-10-20
 
@@ -1257,7 +1269,8 @@ Initial crates.io release.
 
 Pre-release tag. Not published to crates.io.
 
-[Unreleased]: https://github.com/ProjectASAP/asap_sketchlib/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/ProjectASAP/asap_sketchlib/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/ProjectASAP/asap_sketchlib/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ProjectASAP/asap_sketchlib/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ProjectASAP/asap_sketchlib/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/ProjectASAP/asap_sketchlib/compare/v0.2.1...v0.2.2
