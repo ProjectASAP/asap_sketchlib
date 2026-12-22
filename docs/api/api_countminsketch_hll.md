@@ -13,9 +13,10 @@ answers "how many distinct `distinct_value`s have been seen for this `key`?"
 
 A Count-Min-shaped `rows x cols` grid whose every cell is a small
 HyperLogLog, stored as one contiguous `Vector3D<u8>` of shape
-`rows x cols x 2^precision`. There is no Count-Sketch sign; the estimator is
-the **minimum** across rows, because a cell accumulates the distinct values of
-every key that lands in it and so can only over-report.
+`rows x cols x 2^precision`. There is no Count-Sketch sign. The estimate is
+the classic HyperLogLog estimate of the register-wise **minimum** across the
+key's rows: a cell accumulates the distinct values of every key that lands in
+it, so each of its registers is at least the key's own.
 
 ## Type/Struct
 
@@ -86,7 +87,9 @@ bucket, so a key writes the same register array into every bucket it touches.
 A bucket no other key shares therefore holds exactly that array, and a key
 with at least one collision-free row is answered by HyperLogLog alone — the
 relative standard error is `1.04 / sqrt(2^precision)` and nothing is added by
-the grid. Collisions can only raise an estimate, never lower it.
+the grid. Collisions can only raise a register, never lower it. The classic
+estimator is not monotone in its registers (it switches from linear counting
+to the raw estimate), so a raised register can lower the estimate.
 
 ## Caveats
 

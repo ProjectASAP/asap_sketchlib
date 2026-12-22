@@ -208,6 +208,13 @@ impl<T> Vector3D<T> {
         }
     }
 
+    /// The column `hashed_val` selects in `row`, as the `fast_*` methods
+    /// read it.
+    #[inline(always)]
+    pub fn fast_col<Hash: MatrixFastHash>(&self, hashed_val: &Hash, row: usize) -> usize {
+        self.col_for_row(hashed_val, row)
+    }
+
     /// Queries every row through a hashed column selection and returns the
     /// minimum of the per-row results.
     ///

@@ -208,7 +208,7 @@ Data inputs: none.
 | Merge | `O(dw·2^p)` | `2dw·2^p` |
 
 - An update sets one register in one cell per row, and a query reads every register of those `d` cells.
-- The readout is the smallest of `d` HyperLogLog estimates, and that minimum has no stated bound.
+- The readout is the HyperLogLog estimate of the register-wise minimum of `d` cells, and it has no stated bound.
 - Inputs may overlap.
 
 ### MicroCm
