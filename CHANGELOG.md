@@ -214,6 +214,14 @@ signals a backwards-compatible change.
   that needs more than `BLOOM_MAX_BITS`, where it used to return the widest
   slices that fit. `with_capacity` panics there. `predicted_fpp` uses the
   exact rate in place of `(1 - e^(-n/cols))^rows`.
+- **Elastic under round-robin Octo routing never under-estimates.** New
+  `OctoAggregator::flows_span_workers` (default: no-op) is called by a
+  `RoundRobin` `OctoRuntime` before the first delta; `ElasticOctoAggregator`
+  then seats every heavy message flagged, so every resident reads through to
+  the light layer. A flow split across workers could be seated unflagged over
+  light mass it never read: with 2 workers, 1 bucket and the stream
+  `f g x f x f`, `estimate(f)` was 1. `ElasticOctoAggregator` gains a private
+  field, so it can no longer be built as a struct literal.
 - **`Kll::update` regains most of its pre-0.4.0 speed.** With the lazily grown
   buffer, `compress_while_updating` was inlined into the insert path, which
   then no longer inlined into callers; a stream of updates ran about 10%

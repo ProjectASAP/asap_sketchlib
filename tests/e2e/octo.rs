@@ -3077,9 +3077,13 @@ mod heavy_hitters {
     impl OctoElastic {
         fn new(workers: usize, buckets: i32, rows: usize, cols: usize, route: Route) -> Self {
             let plan = ElasticOctoPlan::new(buckets, rows, cols);
+            let mut parent = plan.aggregator();
+            if route == Route::RoundRobin {
+                parent.flows_span_workers();
+            }
             Self {
                 children: (0..workers).map(|id| plan.worker(id)).collect(),
-                parent: plan.aggregator(),
+                parent,
                 route,
                 sent_counters: 0,
             }
@@ -3724,7 +3728,8 @@ mod heavy_hitters {
     /// held by eviction ships `eviction: true` with its votes, and a worker
     /// eviction ships `ElasticDelta::Evicted` under the victim's key. Together
     /// those make a flushed parent one-sided: no flow, resident or evicted, may
-    /// read back below its true size.
+    /// read back below its true size. Under round-robin routing the parent is
+    /// told flows span workers and flags every heavy message, so it holds too.
     ///
     /// Drop either mechanism and a heavy flow whose parent bucket never evicted
     /// anyone loses whatever a *worker* eviction had already put in the light
@@ -3734,8 +3739,11 @@ mod heavy_hitters {
         let stream = flow_stream(60_000, 4_096, 22_004);
         let truth = truth_of(&stream);
 
-        for workers in [1usize, 2, 4, 8] {
-            let mut octo = OctoElastic::new(workers, 128, 3, 2_048, Route::HashByKey);
+        for (workers, route) in [1usize, 2, 4, 8]
+            .into_iter()
+            .flat_map(|w| [(w, Route::HashByKey), (w, Route::RoundRobin)])
+        {
+            let mut octo = OctoElastic::new(workers, 128, 3, 2_048, route);
             for (i, raw) in stream.iter().enumerate() {
                 octo.insert(i, *raw);
             }
@@ -3746,7 +3754,7 @@ mod heavy_hitters {
                 let estimate = octo.sketch().estimate(key.clone());
                 assert!(
                     estimate >= *exact as i32,
-                    "{workers} workers: {key} read back {estimate} against a true {exact}"
+                    "{workers} workers, {route:?}: {key} read back {estimate} against a true {exact}"
                 );
                 if !octo.sketch().heavy.iter().any(|b| b.flow_id == *key) {
                     evicted += 1;
@@ -3754,7 +3762,7 @@ mod heavy_hitters {
             }
             assert!(
                 evicted > 0,
-                "{workers} workers: a 128-bucket table must push flows into the light layer"
+                "{workers} workers, {route:?}: a 128-bucket table must push flows into the light layer"
             );
         }
     }

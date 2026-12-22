@@ -143,6 +143,10 @@ pub trait OctoAggregator: Send {
 
     /// Apply a single delta to the parent sketch.
     fn apply(&mut self, delta: Self::Delta);
+
+    /// Called before the first delta when one flow's arrivals may reach
+    /// several workers. The default ignores it.
+    fn flows_span_workers(&mut self) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -1259,7 +1263,10 @@ where
     {
         let num_workers = config.num_workers.max(1);
         let workers: Vec<L::Worker> = (0..num_workers).map(|id| plan.worker(id)).collect();
-        let parent = parent_factory();
+        let mut parent = parent_factory();
+        if config.partition == OctoPartition::RoundRobin {
+            parent.flows_span_workers();
+        }
         let core = OctoCore::start(workers, parent, config);
 
         Self {
@@ -2417,6 +2424,8 @@ impl OctoWorker for ElasticOctoWorker {
 pub struct ElasticOctoAggregator {
     /// Parent Elastic sketch updated by worker deltas.
     pub sketch: ElasticSketch,
+    /// Whether every heavy message seats its flow flagged.
+    flag_every_heavy: bool,
 }
 
 impl ElasticOctoAggregator {
@@ -2425,6 +2434,7 @@ impl ElasticOctoAggregator {
     pub fn new(bucket_count: i32, light_rows: usize, light_cols: usize) -> Self {
         Self {
             sketch: ElasticSketch::with_heavy_and_light(bucket_count, light_rows, light_cols),
+            flag_every_heavy: false,
         }
     }
 }
@@ -2439,10 +2449,18 @@ impl OctoAggregator for ElasticOctoAggregator {
                 key,
                 votes,
                 eviction,
-            } => self.sketch.merge_heavy(key, votes as i32, eviction),
+            } => self
+                .sketch
+                .merge_heavy(key, votes as i32, eviction || self.flag_every_heavy),
             ElasticDelta::Evicted { key, votes } => self.sketch.absorb_evicted(key, votes as i32),
             ElasticDelta::Light(delta) => self.sketch.light.apply_delta(delta),
         }
+    }
+
+    /// Another worker may hold the flow's mass in its light layer, sent
+    /// without a key, so every resident reads through to the light layer.
+    fn flows_span_workers(&mut self) {
+        self.flag_every_heavy = true;
     }
 }
 
@@ -2988,6 +3006,26 @@ where
 #[cfg(test)]
 mod worker_tests {
     use super::*;
+
+    /// Flows that span workers: a worker's light layer can hold a flow's
+    /// mass without its key, so the parent reads every resident through.
+    #[test]
+    fn elastic_parent_told_flows_span_workers_never_underestimates() {
+        let plan = ElasticOctoPlan::new(1, 3, 64);
+        let mut workers: Vec<_> = (0..2).map(|id| plan.worker(id)).collect();
+        let mut parent = plan.aggregator();
+        parent.flows_span_workers();
+        let key = |raw: u64| flow_key_string(&DataInput::U64(raw));
+        for (i, raw) in [1u64, 2, 3, 1, 3, 1].into_iter().enumerate() {
+            workers[i % 2].process(&key(raw), &mut |d: ElasticDelta| parent.apply(d));
+        }
+        for worker in workers.iter_mut() {
+            worker.flush(&mut |d: ElasticDelta| parent.apply(d));
+        }
+        for (raw, truth) in [(1u64, 3), (2, 1), (3, 2)] {
+            assert!(parent.sketch.estimate(key(raw)) >= truth, "flow {raw}");
+        }
+    }
 
     #[test]
     fn compact_worker_clears_the_counter_it_promotes() {
