@@ -656,9 +656,7 @@ let result = run_octo(&inputs, &config, plan, || CountMinSketchOctoAggregator::n
 - The Elastic aggregator ORs the sending worker's flag into a parent bucket
   the arriving key ends up resident in, and flags outright the bucket a
   keyed eviction spill names. That carries the guarantee under
-  `HashByKey`. Under `RoundRobin` it does not: a flow unflagged on the
-  worker that holds it and spilled unkeyed by the workers that do not
-  reads back low — see above.
+  `HashByKey`. Under `RoundRobin` it flags every resident; see above.
 - A Coco or Elastic worker promotes a key it may not currently hold. Coco's
   losing arrival promotes the *incumbent* of the bucket it hit, and an
   Elastic eviction spills the *evicted* resident, so a message can name a
