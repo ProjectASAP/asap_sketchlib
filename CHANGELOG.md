@@ -228,6 +228,10 @@ signals a backwards-compatible change.
   same entries holds, so a decoded sketch grows within
   `theoretical_memory_bytes`. Delta decoders still reserve for their entries
   alone.
+- **RegularPath `update_emit_delta_with_threshold` hashes with the sketch's
+  hasher `H`** on `CountMinSketch` and `CountSketch`, so its deltas land in
+  the cells `update` and `estimate` use. It hashed with `DefaultXxHasher`
+  whatever `H` was.
 - **Clones and applied deltas keep the heap's capacity.** `CommonHeap` and
   `TopKHeap` clones keep their source's slots and index buckets, and
   `merge_delta` on the WithHeap sketches refills the sketch's own heap, so

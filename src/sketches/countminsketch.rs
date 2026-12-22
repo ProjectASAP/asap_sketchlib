@@ -20,7 +20,7 @@ use crate::octo_delta::{
 use crate::{
     DataInput, DefaultMatrixI32, DefaultMatrixI64, DefaultMatrixI128, DefaultXxHasher, FastPath,
     FastPathHasher, FixedMatrix, MATRIX_MAX_ROWS, MatrixFastHash, MatrixStorage, NitroTarget,
-    QuickMatrixI64, QuickMatrixI128, RegularPath, SketchHasher, Vector2D, hash64_seeded,
+    QuickMatrixI64, QuickMatrixI128, RegularPath, SketchHasher, Vector2D,
     nitro_delta_saturated_i32,
 };
 
@@ -604,7 +604,7 @@ impl<S: MatrixStorage<Counter = i32>, H: SketchHasher> CountMinSketch<S, Regular
         let rows = self.counts.rows();
         let cols = self.counts.cols();
         for r in 0..rows {
-            let hashed = hash64_seeded(r, value);
+            let hashed = H::hash64_seeded(r, value);
             let col = ((hashed & LOWER_32_MASK) as usize) % cols;
             self.counts.increment_by_row(r, col, 1);
             let current = self.counts.query_one_counter(r, col);
@@ -920,6 +920,47 @@ mod tests {
     use crate::test_utils::{all_counter_zero_i32, counter_index};
     use crate::{DataInput, MATRIX_MAX_ROWS, hash64_seeded};
     use std::panic::catch_unwind;
+
+    #[derive(Clone, Debug)]
+    struct ShiftedSeedHasher;
+
+    impl SketchHasher for ShiftedSeedHasher {
+        type HashType = <crate::DefaultXxHasher as SketchHasher>::HashType;
+
+        fn hash64_seeded(seed_index: usize, key: &DataInput) -> u64 {
+            crate::DefaultXxHasher::hash64_seeded(seed_index + 7, key)
+        }
+        fn hash128_seeded(seed_index: usize, key: &DataInput) -> u128 {
+            crate::DefaultXxHasher::hash128_seeded(seed_index + 7, key)
+        }
+        fn hash64_seeded_owned(seed_index: usize, key: &crate::OwnedDataInput) -> u64 {
+            crate::DefaultXxHasher::hash64_seeded_owned(seed_index + 7, key)
+        }
+        fn hash128_seeded_owned(seed_index: usize, key: &crate::OwnedDataInput) -> u128 {
+            crate::DefaultXxHasher::hash128_seeded_owned(seed_index + 7, key)
+        }
+        fn hash_for_matrix_seeded(
+            seed_index: usize,
+            rows: usize,
+            cols: usize,
+            key: &DataInput,
+        ) -> Self::HashType {
+            crate::DefaultXxHasher::hash_for_matrix_seeded(seed_index + 7, rows, cols, key)
+        }
+    }
+
+    /// The emit-delta path writes the cells `update` and `estimate` read, under
+    /// any hasher.
+    #[test]
+    fn emit_delta_writes_the_cells_of_the_sketch_hasher() {
+        type Sketch = CountMinSketch<Vector2D<i32>, RegularPath, ShiftedSeedHasher>;
+        let key = DataInput::U64(42);
+        let mut sketch = Sketch::with_dimensions(4, 64);
+        for _ in 0..5 {
+            sketch.update_emit_delta_with_threshold(&key, 1000, &mut |_| {});
+        }
+        assert_eq!(sketch.estimate(&key), 5);
+    }
 
     /// `with_dimensions` and `from_storage` panic on both paths exactly when
     /// `check_shape` refuses the shape: a zero dimension or a counter count
