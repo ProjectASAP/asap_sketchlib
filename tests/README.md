@@ -34,6 +34,7 @@ its theorem.
 | `bug_verification.rs` | Regression tests for fixed wrong-query-results bugs |
 | `heap_memory_bytes.rs` | Memory estimates checked against a counting global allocator; its own binary so no other test allocates during a count |
 | `pbt/` | Property tests under `proptest`, one target (`cargo test --test pbt`): merge algebra, path equivalence, wire and ASAPv1 round-trips, and the papers' own reference models. `PBT_COVERAGE.md` lists every law, one section per sketch |
+| `exhaustive/` | Theorems on every coin outcome, hash assignment or short stream of a small sketch, one target (`cargo test --test exhaustive`), compared exactly. Covers the enumerated sizes only, and takes the hash and the coins as uniform and independent |
 | `spec_self_tests.rs` | The specs checking themselves — the median's bad-row threshold, the binomial tails it selects, the four-row counter-example behind it, and the simultaneous `kappa` search. Its own binary because a `#[test]` in `common/specs.rs` runs once per target that pulls `common` in |
 
 ## Onboarding a new sketch
@@ -103,6 +104,7 @@ its theorem.
 ```bash
 cargo test --test e2e                     # every end-to-end suite
 cargo test --test pbt                     # every property test
+cargo test --test exhaustive              # every small-scope enumeration
 cargo test --test e2e matrix_instances::  # every storage x path instance
 cargo test --test conformance_kit         # kit + reference adapters
 cargo test --all-features                 # everything, incl. the experimental suites
