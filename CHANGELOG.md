@@ -10,6 +10,13 @@ signals a backwards-compatible change.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`TumblingWindow` crosses a gap in time independent of its length**: an
+  update or flush far past the active window, such as a first Unix timestamp,
+  closes at most `max_windows + 1` windows and leaves the same state as
+  before.
+
 ## [0.5.0] - 2026-12-22
 
 Breaking release. DDSketch, Bloom, Space-Saving, `CountSketchWithL2Norm`,

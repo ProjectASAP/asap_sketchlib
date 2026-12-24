@@ -461,7 +461,7 @@ impl<P: Default> Default for TumblingParams<P> {
 pub struct TumblingData<D> {
     /// `t`, the closed windows a query merges; `max_windows` when unknown.
     pub windows: Option<usize>,
-    /// `b`, the window boundaries one update crosses; unbounded when unknown.
+    /// `b`, the window boundaries one update crosses; any number when unknown.
     pub boundaries: Option<u64>,
     /// The inner data of each window's state.
     pub inner: D,
@@ -507,7 +507,9 @@ where
     }
 
     fn theoretical_update_ops(params: &Self::Params, data: &Self::Data) -> f64 {
-        let boundaries = data.boundaries.map_or(f64::INFINITY, |b| b as f64);
+        // A longer run closes the first window and the last `max_windows`.
+        let most = params.max_windows as u64 + 1;
+        let boundaries = data.boundaries.map_or(most, |b| b.min(most)) as f64;
         let boundary = 4.0
             + 2.0 * params.max_windows as f64
             + S::theoretical_cells(&params.inner, &data.inner);

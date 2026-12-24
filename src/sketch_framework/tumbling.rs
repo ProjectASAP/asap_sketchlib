@@ -381,20 +381,38 @@ impl<S: TumblingWindowSketch> TumblingWindow<S> {
     /// in `max_windows`, so a long enough gap retires every window that holds
     /// data.
     pub fn update_weighted(&mut self, time: u64, key: &DataInput, weight: i64) {
-        // Advance windows as needed.
-        while time >= self.active_start + self.window_size {
-            self.close_active();
-        }
+        self.advance_to(time);
         self.active.tumbling_update_weighted(key, weight);
     }
 
     /// Force-close the active window at `current_time` and open a fresh one.
     pub fn flush(&mut self, current_time: u64) {
-        while current_time >= self.active_start + self.window_size {
-            self.close_active();
-        }
+        self.advance_to(current_time);
         // If the active window still contains the current_time, close it anyway.
         self.close_active();
+    }
+
+    /// Closes every window that ends at or before `time`. Of a longer run
+    /// only the first and the last `max_windows` are closed one by one: the
+    /// windows between are empty and evicted before the run ends.
+    fn advance_to(&mut self, time: u64) {
+        let passed = time.saturating_sub(self.active_start) / self.window_size;
+        let retained = self.max_windows as u64;
+        if passed <= retained {
+            for _ in 0..passed {
+                self.close_active();
+            }
+            return;
+        }
+        self.close_active();
+        let skipped = passed - 1 - retained;
+        self.active_window_id += skipped;
+        self.active_start += skipped * self.window_size;
+        self.active
+            .tumbling_open_window(&self.pool.config, self.active_window_id);
+        for _ in 0..retained {
+            self.close_active();
+        }
     }
 
     /// Close the active window, push it to closed, evict if over limit.
@@ -1436,6 +1454,78 @@ mod tests {
         opened.sort_unstable();
         opened.dedup();
         assert_eq!(opened.len(), 6, "two windows share a coin");
+    }
+
+    /// Every gap leaves the state that closing its windows one at a time
+    /// leaves: window ids, contents, coins and pool.
+    #[test]
+    fn a_gap_equals_closing_its_windows_one_by_one() {
+        const SIZE: u64 = 10;
+        let state = |tw: &TumblingWindow<Kll>| {
+            let windows: Vec<_> = tw
+                .closed
+                .iter()
+                .map(|w| (w._window_id, &w.sketch))
+                .chain([(tw.active_window_id, &tw.active)])
+                .map(|(id, s)| (id, s.count(), s.rank(f64::MAX), s.coin_state()))
+                .collect();
+            (
+                windows,
+                tw.active_start,
+                tw.pool_available(),
+                tw.pool_total_allocated(),
+            )
+        };
+        for max_windows in 0..=4usize {
+            for pool in 0..=7usize {
+                for before in 0..=6u64 {
+                    for gap in 0..=9u64 {
+                        let open = || {
+                            let config = KllConfig {
+                                k: 8,
+                                m: 2,
+                                seed: Some(7),
+                            };
+                            let mut tw =
+                                TumblingWindow::<Kll>::new(SIZE, max_windows, config, pool);
+                            for t in 0..=before * SIZE {
+                                tw.update_weighted(t, &DataInput::F64(t as f64), 1);
+                            }
+                            tw
+                        };
+                        let (mut jumped, mut walked) = (open(), open());
+                        let time = (before + gap) * SIZE + 3;
+                        jumped.update_weighted(time, &DataInput::F64(0.5), 1);
+                        for _ in 0..gap {
+                            walked.close_active();
+                        }
+                        walked.update_weighted(time, &DataInput::F64(0.5), 1);
+                        assert_eq!(
+                            state(&jumped),
+                            state(&walked),
+                            "max_windows {max_windows}, pool {pool}, before {before}, gap {gap}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The cost of a gap does not grow with its length: windows of one time
+    /// unit reach the last timestamp.
+    #[test]
+    fn the_last_timestamp_is_reached_at_once() {
+        let config = KllConfig {
+            k: 8,
+            m: 2,
+            seed: Some(7),
+        };
+        let mut tw = TumblingWindow::<Kll>::new(1, 3, config, 2);
+        tw.update_weighted(0, &DataInput::F64(1.0), 1);
+        tw.update_weighted(u64::MAX, &DataInput::F64(2.0), 1);
+        assert_eq!(tw.closed_count(), 3);
+        assert_eq!(tw.active_start, u64::MAX);
+        assert_eq!(tw.query_all().count(), 1);
     }
 
     #[test]

@@ -866,7 +866,7 @@ The Count-Min and Count Sketch parents hash on `RegularPath`, and the HyperLogLo
 `src/sketch_framework/tumbling.rs`.
 It keeps up to `max_windows` closed windows of an inner sketch, aligned to multiples of `window_size`, plus the active one, and takes sketches from a pool of `pool_initial_size`.
 Its analytics hold for inner types that implement `TumblingWindowSketch` and `InnerSketch`: `CountMinSketchFold`, `CountSketchFold`, `Kll` and `UnivMonQ`.
-Data inputs: `t` the closed windows a query merges, `max_windows` when unknown, and `b` the window boundaries one update crosses, unbounded when unknown.
+Data inputs: `t` the closed windows a query merges, `max_windows` when unknown, and `b` the window boundaries one update crosses, any number when unknown.
 
 - A query merges the chosen windows, so its error is the inner bound over exactly their updates.
   The inner data describe the merged state, so a fold window's TopK has a bound only for a query that merges no closed window.
@@ -874,7 +874,8 @@ Data inputs: `t` the closed windows a query merges, `max_windows` when unknown, 
 - `params_for` is the inner `params_for`, around `TumblingParams::around`'s window length 1, 8 windows and a pool of 10.
 - Memory: `size_of::<TumblingWindow>() + S_c·size_of::<ClosedWindow>() + S_f·size_of::<Inner>() + A·(mem_in − size_of::<Inner>())`, with `A = max(pool_initial_size, max_windows + 2)` the most sketches alive.
   `S_c = max(4, 2·max_windows)` and `S_f` are the closed list's and the pool's slots.
-- An update is `U_in`, and each window boundary it crosses adds a pool take, a push, a shift of `max_windows` entries and a clear, `U_in + b·(4 + 2·max_windows + C_in)`.
+- An update is `U_in`, and each window it closes adds a pool take, a push, a shift of `max_windows` entries and a clear, `U_in + min(b, max_windows + 1)·(4 + 2·max_windows + C_in)`.
+  A gap closes at most its first window and its last `max_windows`, since the empty windows between leave nothing behind.
 - `query_recent(t)` clones the active window and merges up to `t` closed windows into it, `C_in + min(t, max_windows)·(1 + M_in)`.
 - Kll and UnivMonQ windows ignore the weight.
 

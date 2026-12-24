@@ -740,20 +740,23 @@ fn tumbling_ops_are_within_their_formulas() {
             },
             ..TumblingData::default()
         };
-        let unbounded = TumblingData {
+        let any_gap = TumblingData {
             boundaries: None,
             ..data
         };
-        assert_eq!(
-            FoldWindow::theoretical_update_ops(&p, &unbounded),
-            f64::INFINITY
-        );
+        let update_any_gap = FoldWindow::theoretical_update_ops(&p, &any_gap);
         let update = FoldWindow::theoretical_update_ops(&p, &data);
         let mut rng = rng(109, i as u64);
         for t in 0..120 {
             let key = DataInput::U64(rng.random_range(0..200));
             // Each update opens the next window, crossing one boundary.
             assert_ops_within("update", update, || w.update_weighted(t * 10, &key, 1));
+        }
+        for t in [1_250, 10_000, 1_766_000_000] {
+            let key = DataInput::U64(rng.random_range(0..200));
+            assert_ops_within("update after a gap", update_any_gap, || {
+                w.update_weighted(t, &key, 1)
+            });
         }
         for t in [1, 3, 9] {
             let windows = TumblingData {
