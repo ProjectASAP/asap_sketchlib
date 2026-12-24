@@ -347,7 +347,8 @@ impl fmt::Display for HydraCounter {
 
 impl HydraCounter {
     /// Insert a value into the counter sketch
-    /// This updates the underlying sketch with the given value
+    /// This updates the underlying sketch with the given value. A KLL
+    /// inserts it `weight` times, never when `weight` is zero or less.
     pub fn update(&mut self, value: &DataInput, weight: Option<i32>) {
         match (self, weight) {
             (HydraCounter::CountMinSketch(cm), None) => cm.update(value),
@@ -357,7 +358,7 @@ impl HydraCounter {
             (HydraCounter::CountSketch(weight), Some(i)) => weight.update_weighted(value, i),
             (HydraCounter::Kll(kll), None) => kll.update_data_input(value).unwrap(),
             (HydraCounter::Kll(kll), Some(i)) => {
-                for _ in 0..i as usize {
+                for _ in 0..i {
                     kll.update_data_input(value).unwrap()
                 }
             }
@@ -419,7 +420,7 @@ impl HydraCounter {
             }
             (HydraCounter::Kll(kll), None) => kll.update_data_input(value).unwrap(),
             (HydraCounter::Kll(kll), Some(i)) => {
-                for _ in 0..i as usize {
+                for _ in 0..i {
                     kll.update_data_input(value).unwrap()
                 }
             }

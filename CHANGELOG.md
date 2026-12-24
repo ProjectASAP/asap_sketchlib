@@ -16,6 +16,8 @@ signals a backwards-compatible change.
   update or flush far past the active window, such as a first Unix timestamp,
   closes at most `max_windows + 1` windows and leaves the same state as
   before.
+- **A Hydra with KLL cells returns from an update with a negative count**: a
+  count of zero or less inserts nothing into a KLL cell.
 
 ## [0.5.0] - 2026-12-22
 
