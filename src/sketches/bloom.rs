@@ -3,9 +3,9 @@
 //! Approximate set membership: `contains` never says no about a key that was
 //! inserted, and says yes about some keys that were not.
 //!
-//! This is the *partitioned* variant. The filter is a [`BitMatrix`](crate::BitMatrix) of `rows`
+//! This is the *partitioned* variant. The filter is a [`crate::BitMatrix`] of `rows`
 //! slices by `cols` bits, one slice per hash function, which is the same
-//! `rows x cols` shape [`CountMinSketch`] probes — one cell per row,
+//! `rows x cols` shape [`crate::CountMinSketch`] probes — one cell per row,
 //! folded from the same seeded hashes. A membership query is the minimum across
 //! rows, which over single bits is their AND.
 //!
