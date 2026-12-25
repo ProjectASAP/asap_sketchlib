@@ -29,7 +29,7 @@
 //! without it, and a zoom rescales all of them together. An insert reads the
 //! shutter, may roll it into a pixel, and may rescale every pixel — one
 //! cell's worth of coupled state per item. That is what
-//! [`Vector3D`](crate::Vector3D) is for, and why `T + 2` separate
+//! [`crate::Vector3D`] is for, and why `T + 2` separate
 //! [`Vector2D`](crate::Vector2D)s would not be the same structure: no
 //! arrangement of independent matrices lets one exponent rescale a cell.
 //!
