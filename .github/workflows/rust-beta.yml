@@ -1,0 +1,62 @@
+name: Rust Beta
+
+# The CI checks on the next Rust release. No pull request waits on it.
+on:
+  schedule:
+    - cron: "0 13 * * 1"
+  workflow_dispatch:
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - ".github/workflows/rust-beta.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  beta:
+    name: Checks on Rust beta
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Set up Rust
+        id: rust
+        uses: dtolnay/rust-toolchain@beta
+        with:
+          components: rustfmt, clippy
+
+      # Every check runs even when an earlier one fails, so one run lists all.
+      - name: Check Format
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy with all features
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Run clippy on the default feature set
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run clippy with octo-runtime alone
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: cargo clippy --workspace --all-targets --features octo-runtime --locked -- -D warnings
+
+      - name: Run clippy with experimental alone
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: cargo clippy --workspace --all-targets --features experimental --locked -- -D warnings
+
+      - name: Check documentation build
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --all-features --locked
+
+      - name: Run tests
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: cargo test --all-features --locked

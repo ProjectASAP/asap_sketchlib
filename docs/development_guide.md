@@ -45,3 +45,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
 The Rust CI workflow skips `**/*.md` and `docs/**`; the docs workflow runs on
 `docs/**`, `README.md`, `src/**` and the
 manifests. A documentation-only change is therefore gated by rustdoc alone.
+
+These gates run on Rust stable. `.github/workflows/rust-beta.yml` runs the same
+checks on Rust beta every Monday and blocks no pull request; a failure there is
+to be fixed before that beta becomes stable.
