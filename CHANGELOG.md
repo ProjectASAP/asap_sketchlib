@@ -10,12 +10,18 @@ signals a backwards-compatible change.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-25
+
+Fixes a stall in `TumblingWindow` and an endless loop in a Hydra with KLL
+cells. No API or wire format change.
+
 ### Fixed
 
 - **`TumblingWindow` crosses a gap in time independent of its length**: an
   update or flush far past the active window, such as a first Unix timestamp,
   closes at most `max_windows + 1` windows and leaves the same state as
-  before.
+  before. `theoretical_update_ops` counts at most that many, so it is finite
+  when `boundaries` is unknown.
 - **A Hydra with KLL cells returns from an update with a negative count**: a
   count of zero or less inserts nothing into a KLL cell.
 
@@ -1278,7 +1284,8 @@ Initial crates.io release.
 
 Pre-release tag. Not published to crates.io.
 
-[Unreleased]: https://github.com/ProjectASAP/asap_sketchlib/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/ProjectASAP/asap_sketchlib/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/ProjectASAP/asap_sketchlib/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/ProjectASAP/asap_sketchlib/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ProjectASAP/asap_sketchlib/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ProjectASAP/asap_sketchlib/compare/v0.2.2...v0.3.0
