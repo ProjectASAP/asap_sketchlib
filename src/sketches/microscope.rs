@@ -885,7 +885,6 @@ mod tests {
 
     /// A merge takes its rounding draws from the sketch's own stream, so two
     /// successive merges do not replay identical rounding.
-
     #[test]
     fn merge_advances_the_rounding_stream() {
         let mut a = sketch(2, 32, 4, 4_000);
