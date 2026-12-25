@@ -244,7 +244,8 @@ impl Hydra {
     ///
     /// `key` supplies one value per schema column, positionally. The row fans
     /// out into all `2^D - 1` non-empty subpopulations it belongs to, each
-    /// hashed with its column labels attached.
+    /// hashed with its column labels attached. `count` weights the row, as
+    /// [`HydraCounter::update`] applies it to each cell.
     pub fn update(
         &mut self,
         key: &[&str],
@@ -1295,6 +1296,30 @@ mod tests {
         distinct.dedup();
         assert_eq!(distinct.len(), first.len(), "cells share a coin: {first:?}");
         assert_eq!(first, coins(&build()));
+    }
+
+    /// A KLL cannot delete, so a count of zero or less leaves it as it was.
+    #[test]
+    fn kll_cells_ignore_a_count_of_zero_or_less() {
+        let value = DataInput::F64(9.0);
+        let mut hydra =
+            Hydra::with_schema(2, 8, ["region"], HydraCounter::Kll(Kll::default())).unwrap();
+        hydra
+            .update(&["eu"], &DataInput::F64(1.0), Some(3))
+            .unwrap();
+        let mut counter = HydraCounter::Kll(Kll::default());
+        counter.update(&DataInput::F64(1.0), Some(3));
+        let hash = hash_for_matrix_seeded(HYDRA_SEED_INDEX, 2, 8, &value);
+        for count in [0, -1, i32::MIN] {
+            hydra.update(&["eu"], &value, Some(count)).unwrap();
+            counter.update(&value, Some(count));
+            counter.update_with_hash(&value, &hash, Some(count));
+        }
+        assert_eq!(hydra.query_cdf(&[Some("eu")], 1.0).unwrap(), 1.0);
+        let HydraCounter::Kll(kll) = &counter else {
+            unreachable!()
+        };
+        assert_eq!((kll.count(), kll.rank(1.0)), (3, 3));
     }
 
     #[test]
